@@ -4,7 +4,7 @@ export default defineConfig({
     entry: ['src/index.ts'],
     outDir: 'dist',
     format: ['esm'],
-    target: 'node20',
+    target: 'node22',
     clean: true,
     banner: {
         js: '#!/usr/bin/env node'

@@ -1,7 +1,7 @@
 [![CI](https://github.com/tylersatre/vue-ts-lsp/actions/workflows/ci.yml/badge.svg)](https://github.com/tylersatre/vue-ts-lsp/actions/workflows/ci.yml)
 [![npm version](https://img.shields.io/npm/v/vue-ts-lsp.svg)](https://www.npmjs.com/package/vue-ts-lsp)
 [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Node.js >= 20.19.0](https://img.shields.io/badge/node-%3E%3D20.19.0-brightgreen.svg)](https://nodejs.org)
+[![Node.js >= 22.12.0](https://img.shields.io/badge/node-%3E%3D22.12.0-brightgreen.svg)](https://nodejs.org)
 
 # vue-ts-lsp
 
@@ -31,7 +31,7 @@ This proxy fills the gap by acting as both the LSP server (to Claude Code) and t
 
 ## Installation
 
-Requires Node.js >= 20.19.0 and Claude Code 2.1.288 or later. Behavior is verified against Claude Code 2.1.311.
+Requires Node.js >= 22.12.0 and Claude Code 2.1.288 or later. Behavior is verified against Claude Code 2.1.311.
 
 ### 1. Install the language server
 

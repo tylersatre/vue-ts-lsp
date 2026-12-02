@@ -15,7 +15,7 @@ This is the shared repository guide for coding agents. `CLAUDE.md` imports this 
 
 ## Build Commands
 
-Use Node.js >= 20.19.0 and npm, matching `package.json`.
+Use Node.js >= 22.12.0 and npm, matching `package.json`.
 
 ```bash
 npm run build                 # tsup: src/index.ts → dist/index.js (ESM, with shebang)

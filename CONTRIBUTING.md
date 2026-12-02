@@ -8,7 +8,7 @@ Open an issue using the [bug report template](https://github.com/tylersatre/vue-
 
 ## Development Setup
 
-**Prerequisites:** Node.js >= 20.19.0 (see `package.json`), npm
+**Prerequisites:** Node.js >= 22.12.0 (see `package.json`), npm
 
 ```bash
 git clone https://github.com/tylersatre/vue-ts-lsp.git
