@@ -231,7 +231,9 @@ export async function requestImportDefinitionProbe(ctx: ProxyContext, requestUri
         `textDocument/definition probe open uri=${requestUri} probe=${probe.uri} module=${importTarget.moduleSpecifier} import=${importTarget.localName}`
     )
 
-    safeSendNotification(ctx.currentVtsls, 'textDocument/didOpen', {
+    // Closed on the vtsls it was opened on: a replacement started meanwhile never had it.
+    const probeConn = ctx.currentVtsls
+    safeSendNotification(probeConn, 'textDocument/didOpen', {
         textDocument: {
             uri: probe.uri,
             languageId: 'typescript',
@@ -264,9 +266,11 @@ export async function requestImportDefinitionProbe(ctx: ProxyContext, requestUri
         logger.warn('proxy', `textDocument/definition probe ${requestUri} ERROR: ${msg}`)
         return null
     } finally {
-        safeSendNotification(ctx.currentVtsls, 'textDocument/didClose', {
-            textDocument: { uri: probe.uri }
-        })
+        if (probeConn === ctx.currentVtsls) {
+            safeSendNotification(probeConn, 'textDocument/didClose', {
+                textDocument: { uri: probe.uri }
+            })
+        }
     }
 }
 

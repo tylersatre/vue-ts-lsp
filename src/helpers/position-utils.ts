@@ -22,12 +22,21 @@ function computeLineStarts(text: string): number[] {
 // time. Reading the text up to each offset made that quadratic in the document's size
 // (building the identifier index of a 1.5 MB, two-line minified bundle took 36 s, now
 // 0.1 s), so the line starts of the text last asked about are kept: one pass over it,
-// then a binary search per offset.
+// then a binary search per offset. The builders run synchronously, so the entry is
+// dropped on the next turn of the event loop rather than keeping a large text alive.
 let lineStartsOfLastText: { text: string; lineStarts: number[] } | null = null
+let lineStartsReleaseScheduled = false
 
 function lineStartsOf(text: string): number[] {
     if (lineStartsOfLastText === null || lineStartsOfLastText.text !== text) {
         lineStartsOfLastText = { text, lineStarts: computeLineStarts(text) }
+        if (!lineStartsReleaseScheduled) {
+            lineStartsReleaseScheduled = true
+            setImmediate(() => {
+                lineStartsReleaseScheduled = false
+                lineStartsOfLastText = null
+            })
+        }
     }
     return lineStartsOfLastText.lineStarts
 }

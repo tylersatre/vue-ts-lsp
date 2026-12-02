@@ -40,8 +40,14 @@ export function installStdoutGuard(): StdoutGuard {
     const end = stdout.end.bind(stdout)
     let disposed = false
 
-    const divert = (chunk: Uint8Array | string, done?: WriteCallback): void => {
-        const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
+    const divert = (chunk: Uint8Array | string, done?: WriteCallback, encoding?: BufferEncoding): void => {
+        // A string written with an encoding names bytes (hex, base64, ...), not text.
+        const text =
+            typeof chunk === 'string'
+                ? encoding === undefined || encoding === 'utf8' || encoding === 'utf-8'
+                    ? chunk
+                    : Buffer.from(chunk, encoding).toString('utf8')
+                : Buffer.from(chunk).toString('utf8')
         try {
             stderr.write(`${DIVERTED_PREFIX}${text}${text.endsWith('\n') ? '' : '\n'}`, done)
         } catch {
@@ -57,7 +63,11 @@ export function installStdoutGuard(): StdoutGuard {
             // A reference captured while the guard was active must not keep diverting.
             return typeof encodingOrCallback === 'function' ? write(chunk, encodingOrCallback) : write(chunk, encodingOrCallback, callback)
         }
-        divert(chunk, typeof encodingOrCallback === 'function' ? encodingOrCallback : callback)
+        if (typeof encodingOrCallback === 'function') {
+            divert(chunk, encodingOrCallback)
+        } else {
+            divert(chunk, callback, encodingOrCallback)
+        }
         // Never report backpressure: no 'drain' follows a write that did not reach stdout.
         return true
     }
@@ -74,7 +84,7 @@ export function installStdoutGuard(): StdoutGuard {
         const chunk = typeof chunkOrCallback === 'function' ? null : chunkOrCallback
         const done = [chunkOrCallback, encodingOrCallback, callback].find((argument) => typeof argument === 'function')
         if (chunk !== null && chunk !== undefined) {
-            divert(chunk, done)
+            divert(chunk, done, typeof encodingOrCallback === 'string' ? encodingOrCallback : undefined)
         } else if (done !== undefined) {
             setImmediate(done)
         }

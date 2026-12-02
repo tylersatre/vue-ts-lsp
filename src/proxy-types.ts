@@ -178,6 +178,8 @@ export interface OpenDocumentsGeterrState {
     enqueued: boolean
     /** How many requests listing every open document the proxy has handed to vtsls. */
     sends: number
+    /** The `sends` number of the latest such request that reached tsserver; failed ones cover nothing. */
+    coveredThrough: number
 }
 
 /** A document a fallback stage opened on vtsls for itself; see `openTemporaryVtslsDocument`. */

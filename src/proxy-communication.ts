@@ -501,13 +501,15 @@ export async function sendTsserverCommand(
     reason: string,
     executeInfo?: TsserverRequestExecuteInfo,
     requestOptions?: DownstreamRequestOptions
-): Promise<void> {
+): Promise<boolean> {
     try {
         await sendDownstreamRequest(ctx, 'vtsls', 'workspace/executeCommand', buildTsserverRequestCommand(command, args, executeInfo), requestOptions)
         logger.debug('proxy', `${reason} command=${command} args=${summarizePayload(args)}`)
+        return true
     } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err)
         logger.warn('proxy', `${reason} command=${command} ERROR: ${msg}`)
+        return false
     }
 }
 

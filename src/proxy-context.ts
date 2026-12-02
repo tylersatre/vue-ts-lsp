@@ -139,7 +139,7 @@ export function createProxyContext(
             ['vue', { pending: new Map() }],
             ['script', { pending: new Map() }]
         ]),
-        openDocumentsGeterr: { waiting: new Map(), enqueued: false, sends: 0 },
+        openDocumentsGeterr: { waiting: new Map(), enqueued: false, sends: 0, coveredThrough: 0 },
 
         activeForegroundVtslsRequests: 0,
         vtslsBackgroundQueue: Promise.resolve(),

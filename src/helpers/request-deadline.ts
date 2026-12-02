@@ -106,11 +106,17 @@ export class RequestDeadline {
             return Promise.reject(this.error())
         }
         return new Promise<void>((resolve, reject) => {
+            // Declared first: onExpire runs the listener at once if the deadline has
+            // passed since the check above.
+            let timer: ReturnType<typeof setTimeout> | undefined
             const remove = this.onExpire(() => {
                 clearTimeout(timer)
                 reject(this.error())
             })
-            const timer = setTimeout(() => {
+            if (this.expired) {
+                return
+            }
+            timer = setTimeout(() => {
                 remove()
                 resolve()
             }, ms)

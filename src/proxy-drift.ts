@@ -58,7 +58,7 @@ interface DriftScriptNudge {
     awaiting: Map<string, number>
     sequence: number
     lastResyncAt: number
-    /** `openDocumentsGeterr.sends` at the latest re-sync; a request sent since then covered every re-synced script. */
+    /** `openDocumentsGeterr.sends` at the latest re-sync; a request started since then that reached tsserver covered every re-synced script. */
     sendsAtLastResync: number
     timer: ReturnType<typeof setTimeout> | null
     sending: boolean
@@ -288,7 +288,7 @@ function isScriptNudgeNeeded(ctx: ProxyContext, nudge: DriftScriptNudge): boolea
     if (nudge.awaiting.size === 0) {
         return false
     }
-    if (ctx.openDocumentsGeterr.sends > nudge.sendsAtLastResync) {
+    if (ctx.openDocumentsGeterr.coveredThrough > nudge.sendsAtLastResync) {
         // The nudge of a client edit, or of a .vue document re-synced in the same
         // pass, went out first; it lists every open document.
         logger.debug('proxy', `${SCRIPT_NUDGE_REASON} skipped reason=covered-by-later-request awaiting=${nudge.awaiting.size}`)

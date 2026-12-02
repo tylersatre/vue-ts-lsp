@@ -116,8 +116,10 @@ export async function sendOpenDocumentsGeterr(ctx: ProxyContext, reason: string,
     if (files.length === 0) {
         return
     }
-    ctx.openDocumentsGeterr.sends += 1
-    await sendTsserverCommand(
+    const state = ctx.openDocumentsGeterr
+    state.sends += 1
+    const sequence = state.sends
+    const sent = await sendTsserverCommand(
         ctx,
         'geterr',
         { delay: 0, files },
@@ -129,14 +131,19 @@ export async function sendOpenDocumentsGeterr(ctx: ProxyContext, reason: string,
             timeoutMs: Math.min(ctx.requestTimeoutMs, VTSLS_BACKGROUND_REQUEST_TIMEOUT_MS)
         }
     )
+    // Only a request that reached tsserver covers the edits made before it was started.
+    if (sent) {
+        state.coveredThrough = Math.max(state.coveredThrough, sequence)
+    }
 }
 
 /**
  * Queues the request a Vue or script nudge asks for, or adds the document to the one
  * already waiting in the queue: that request lists every open document when it is
  * sent, so it serves every nudge that came due before then. `sendsAtEdit` is
- * `openDocumentsGeterr.sends` as it was when the document was edited; a request sent
- * since then (by another nudge, or after a disk-drift re-sync) already covered the edit.
+ * `openDocumentsGeterr.sends` as it was when the document was edited; a request started
+ * since then (by another nudge, or after a disk-drift re-sync) that reached tsserver
+ * already covered the edit.
  */
 function requestOpenDocumentsGeterr(ctx: ProxyContext, uri: string, sendsAtEdit: number, reason: string): void {
     const state = ctx.openDocumentsGeterr
@@ -165,7 +172,7 @@ function enqueueOpenDocumentsGeterr(ctx: ProxyContext, reason: string): void {
         for (const [waitingUri, { sendsAtEdit }] of state.waiting) {
             if (ctx.documentStore.get(waitingUri) === undefined) {
                 closed += 1
-            } else if (sendsAtEdit === state.sends) {
+            } else if (state.coveredThrough <= sendsAtEdit) {
                 uncovered.push(waitingUri)
             }
         }
