@@ -253,9 +253,10 @@ describe('document lifecycle self-healing', () => {
     })
 })
 describe('client LRU eviction cycle (didClose then re-didOpen)', () => {
-    // Claude Code >= 2.1.208 evicts documents past a 50-open-doc LRU cap: the evicted
-    // doc gets a didClose, and a fresh didOpen when touched again. Formerly dead code
-    // against 2.1.204, now a real client-driven path.
+    // Claude Code >= 2.1.208 (re-verified against 2.1.311) evicts documents past a
+    // 50-open-doc LRU cap: the evicted doc gets a didClose, and a fresh didOpen when
+    // touched again. The client does not reset its version counter, so a real re-open
+    // carries the previous version + 1 rather than the 1 these tests send.
     let upstream: MockConnection
     let vtslsConn: MockConnection
     let vueLsConn: MockConnection

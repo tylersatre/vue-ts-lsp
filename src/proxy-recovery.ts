@@ -2,6 +2,7 @@ import type { MessageConnection } from 'vscode-jsonrpc/node'
 import type { ProxyContext } from './proxy-context.js'
 import { normalizeSpawnedConnection, buildVtslsInitParams, buildVtslsSettings, buildVueLsInitParams, buildVueLsSettings, isVueUri } from './proxy-utils.js'
 import { safeSendNotification } from './proxy-communication.js'
+import { ChildServerLostError, RestartSkippedError } from './proxy-types.js'
 import * as logger from './logger.js'
 
 type RecoverFn = (reason: string, forceKill?: boolean) => Promise<void>
@@ -9,7 +10,10 @@ type RecoverFn = (reason: string, forceKill?: boolean) => Promise<void>
 /** Everything that differs between the vtsls and vue_ls recovery paths. */
 interface RecoverySpec {
     server: 'vtsls' | 'vue_ls'
-    crashMessage: string
+    /** Shown when recovery is abandoned. */
+    lostMessage: string
+    /** Whether the proxy is worth keeping alive once this child cannot be recovered. */
+    lossIsFatal: boolean
     canSpawn: (ctx: ProxyContext) => boolean
     spawn: (ctx: ProxyContext) => ReturnType<typeof normalizeSpawnedConnection>
     getRetry: (ctx: ProxyContext) => ProxyContext['vtslsRetry']
@@ -30,7 +34,8 @@ interface RecoverySpec {
 
 const VTSLS_SPEC: RecoverySpec = {
     server: 'vtsls',
-    crashMessage: 'vue-ts-lsp: vtsls has crashed too many times and will not be restarted. Please reload your editor.',
+    lostMessage: 'vue-ts-lsp: vtsls could not be restarted. The proxy is exiting so the client can restart it.',
+    lossIsFatal: true,
     canSpawn: (ctx) => ctx.crashOptions?.spawnVtsls !== undefined,
     spawn: (ctx) => normalizeSpawnedConnection(ctx.crashOptions!.spawnVtsls!()),
     getRetry: (ctx) => ctx.vtslsRetry,
@@ -63,7 +68,13 @@ const VTSLS_SPEC: RecoverySpec = {
 
 const VUE_LS_SPEC: RecoverySpec = {
     server: 'vue_ls',
-    crashMessage: 'vue-ts-lsp: vue-language-server has crashed too many times and will not be restarted. Please reload your editor.',
+    lostMessage:
+        'vue-ts-lsp: vue-language-server could not be restarted. Vue document symbols and template diagnostics are unavailable until the proxy is restarted.',
+    // vtsls serves definition, hover, references, implementation and call hierarchy for
+    // .vue files too. Exiting would discard all of that, and since the client's crash
+    // counter resets on every successful initialize, a vue_ls that keeps crashing would
+    // cycle the whole proxy without bound.
+    lossIsFatal: false,
     canSpawn: (ctx) => ctx.crashOptions?.spawnVueLs !== undefined,
     spawn: (ctx) => normalizeSpawnedConnection(ctx.crashOptions!.spawnVueLs!()),
     getRetry: (ctx) => ctx.vueLsRetry,
@@ -102,11 +113,21 @@ const VUE_LS_SPEC: RecoverySpec = {
     }
 }
 
+/** Only vue_ls can be lost while the proxy keeps running; losing vtsls exits instead. */
+function isLost(spec: RecoverySpec, ctx: ProxyContext): boolean {
+    return spec.server === 'vue_ls' && ctx.vueLsLost
+}
+
 function setupCrashRecoveryFor(spec: RecoverySpec, ctx: ProxyContext, conn: MessageConnection, recoverFn: RecoverFn): void {
     if (!spec.canSpawn(ctx)) return
     conn.onClose(() => {
-        if (ctx.shuttingDown) return
-        if (ctx.intentionalRecoveryCloses.delete(conn)) {
+        // Recorded however the close came about (crash, a kill by recovery, shutdown):
+        // a refused restart may only leave a child "in service" if it is still running.
+        ctx.closedChildConnections.add(conn)
+        // Unmark before any early return, or a kill whose close lands late stays marked forever.
+        const intentional = ctx.intentionalRecoveryCloses.delete(conn)
+        if (ctx.shuttingDown || isLost(spec, ctx)) return
+        if (intentional) {
             logger.debug('proxy', `${spec.server} ignored intentional recovery close`)
             return
         }
@@ -114,21 +135,58 @@ function setupCrashRecoveryFor(spec: RecoverySpec, ctx: ProxyContext, conn: Mess
             return
         }
         recoverFn('connection closed').catch((err: unknown) => {
+            // A shutdown (the client's, or the exit after vtsls was lost) ends recoveries
+            // that are still under way: a vue_ls recovery waiting on vtsls then fails
+            // because vtsls never came back. That is expected, and not an error.
+            if (ctx.shuttingDown) {
+                logger.debug('proxy', `${spec.server} recovery ended by shutdown: ${String(err)}`)
+                return
+            }
             logger.error('proxy', `${spec.server} recovery error: ${String(err)}`)
         })
     })
 }
 
-function notifyRetryCap(spec: RecoverySpec, ctx: ProxyContext): void {
-    const retry = spec.getRetry(ctx)
-    logger.error(
-        'proxy',
-        `${spec.server}: retry cap reached (max ${retry.maxRestarts} in ${retry.windowMs / 1000}s, consecutive=${spec.getConsecutiveFailures(ctx)})`
-    )
+/**
+ * A recovery chain retries internally, so its rejection is final: nothing else will
+ * ever restart this child. Without vtsls the proxy is useless, and Claude Code drops
+ * window/showMessage, so the only signal it acts on is the proxy process exiting
+ * non-zero. Without vue_ls the proxy stays up on vtsls, and "lost" is terminal for
+ * this process: recoverServer refuses every later restart, so this runs at most once
+ * per child. The message is sent either way for clients that display it.
+ */
+function abandonRecovery(spec: RecoverySpec, ctx: ProxyContext, err: unknown): void {
+    // Already exiting: a client-driven shutdown, or vtsls was abandoned first (which
+    // also fails a vue_ls recovery that was waiting on it).
+    if (ctx.shuttingDown) return
+    logger.error('proxy', `${spec.server} recovery abandoned: ${String(err)}`)
     safeSendNotification(ctx.upstream, 'window/showMessage', {
         type: 1,
-        message: spec.crashMessage
+        message: spec.lostMessage
     })
+    if (spec.lossIsFatal) {
+        ctx.exitUnrecoverable(`${spec.server} could not be restarted`)
+        return
+    }
+    ctx.vueLsLost = true
+    logger.debug('proxy', 'vue_ls lost: notifications to vue_ls are stopped until the proxy is restarted')
+    // Requests still pending on the dead connection would otherwise sit out their timeout.
+    const listeners = [...ctx.vueLsLostListeners]
+    ctx.vueLsLostListeners.clear()
+    for (const notify of listeners) {
+        notify()
+    }
+}
+
+/** Mirrors the bounds runRecoveryChain enforces, without consuming a restart slot. */
+function restartBudgetExhausted(spec: RecoverySpec, ctx: ProxyContext): boolean {
+    const retry = spec.getRetry(ctx)
+    return spec.getConsecutiveFailures(ctx) >= retry.maxRestarts || !retry.hasBudget()
+}
+
+function describeRestartCap(spec: RecoverySpec, ctx: ProxyContext): string {
+    const retry = spec.getRetry(ctx)
+    return `max ${retry.maxRestarts} in ${retry.windowMs / 1000}s, consecutive=${spec.getConsecutiveFailures(ctx)}`
 }
 
 function disposeFailedCandidate(spec: RecoverySpec, spawned: ReturnType<typeof normalizeSpawnedConnection>): void {
@@ -217,7 +275,7 @@ async function runRecoveryChain(
         // Two independent bounds: the sliding window catches rapid crash bursts, and
         // the consecutive counter catches slow failed-initialize/short-lived cycles.
         if (spec.getConsecutiveFailures(ctx) >= retry.maxRestarts || !retry.canRestart()) {
-            notifyRetryCap(spec, ctx)
+            logger.error('proxy', `${spec.server}: retry cap reached (${describeRestartCap(spec, ctx)})`)
             throw lastError instanceof Error ? lastError : new Error(`${spec.server} recovery retry cap reached`)
         }
 
@@ -225,10 +283,15 @@ async function runRecoveryChain(
         if (ctx.shuttingDown) return
 
         if (shouldForceKill) {
-            // Keep the connection marked until its close is actually observed. A
-            // replacement can fail before SIGTERM produces onClose.
-            ctx.intentionalRecoveryCloses.add(spec.getCurrentConn(ctx))
-            spec.killCurrent(ctx)
+            const current = spec.getCurrentConn(ctx)
+            // An already-closed connection has nothing left to kill, and no close left
+            // to observe that would ever clear the marker.
+            if (!ctx.closedChildConnections.has(current)) {
+                // Keep the connection marked until its close is actually observed. A
+                // replacement can fail before SIGTERM produces onClose.
+                ctx.intentionalRecoveryCloses.add(current)
+                spec.killCurrent(ctx)
+            }
             shouldForceKill = false
         }
 
@@ -274,7 +337,10 @@ async function runRecoveryChain(
                     textDocument: {
                         uri,
                         languageId: doc.languageId,
-                        version: doc.version,
+                        // Differs from the client's version only for a document the
+                        // proxy re-synced from disk; the other child server holds it
+                        // under this version, and diagnostics are matched against it.
+                        version: doc.downstreamVersion ?? doc.version,
                         text: doc.content
                     }
                 })
@@ -308,7 +374,6 @@ async function runRecoveryChain(
             spec.setConsecutiveFailures(ctx, failures)
             if (failures >= retry.maxRestarts) {
                 logger.error('proxy', `${spec.server}: ${failures} consecutive failed recovery attempts; giving up`)
-                notifyRetryCap(spec, ctx)
                 throw err
             }
             reason = `retry after failed recovery: ${String(err)}`
@@ -326,14 +391,32 @@ function recoverServer(
     forceKill: boolean
 ): Promise<void> {
     if (ctx.shuttingDown) return Promise.resolve()
+    if (isLost(spec, ctx)) {
+        return Promise.reject(new ChildServerLostError(spec.server))
+    }
     const active = spec.getRecoveryPromise(ctx)
     if (active !== null) {
         return active
     }
 
-    const recovery = runRecoveryChain(spec, ctx, reason, setupHandlers, forceKill).finally(() => {
-        spec.setRecoveryPromise(ctx, null)
-    })
+    // A restart requested for a request timeout has not killed anything yet. If the
+    // child is still running and the rate limit refuses the restart, leave it exactly
+    // as it was: nothing is superseded, no restart slot is used, and no recovery
+    // promise is published, so nothing else can observe (or be failed by) the refusal.
+    if (forceKill && !ctx.closedChildConnections.has(spec.getCurrentConn(ctx)) && restartBudgetExhausted(spec, ctx)) {
+        const cap = describeRestartCap(spec, ctx)
+        logger.warn('proxy', `${spec.server} restart skipped: restart budget exhausted (${cap}); leaving the running server in service`)
+        return Promise.reject(new RestartSkippedError(spec.server, `restart budget exhausted (${cap})`))
+    }
+
+    const recovery = runRecoveryChain(spec, ctx, reason, setupHandlers, forceKill)
+        .catch((err: unknown) => {
+            abandonRecovery(spec, ctx, err)
+            throw err
+        })
+        .finally(() => {
+            spec.setRecoveryPromise(ctx, null)
+        })
     spec.setRecoveryPromise(ctx, recovery)
     return recovery
 }

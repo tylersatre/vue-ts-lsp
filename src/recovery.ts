@@ -6,15 +6,20 @@ export class RetryTracker {
         readonly windowMs: number = 30_000
     ) {}
 
-    canRestart(): boolean {
+    /** Whether a restart would be allowed right now, without recording one. */
+    hasBudget(): boolean {
         const now = Date.now()
         while (this.timestamps.length > 0 && now - this.timestamps[0]! > this.windowMs) {
             this.timestamps.shift()
         }
-        if (this.timestamps.length >= this.maxRestarts) {
+        return this.timestamps.length < this.maxRestarts
+    }
+
+    canRestart(): boolean {
+        if (!this.hasBudget()) {
             return false
         }
-        this.timestamps.push(now)
+        this.timestamps.push(Date.now())
         return true
     }
 

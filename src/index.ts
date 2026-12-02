@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { setLogLevel, initFileLogging, type LogLevel } from './logger.js'
-import { createUpstreamConnection } from './upstream.js'
+import { createUpstreamConnection, installStdoutGuard } from './upstream.js'
 import { spawnServer, vtslsCommand, vueLsCommand } from './spawn.js'
 import { setupProxy } from './proxy.js'
 
@@ -56,6 +56,8 @@ export function installUnhandledRejectionGuard(): void {
 
 // Resolve symlinks so npm-linked binaries still satisfy the entrypoint guard.
 if (realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+    // First, before anything below can write: from here on only the JSON-RPC transport reaches stdout.
+    installStdoutGuard()
     installUnhandledRejectionGuard()
     const argv = process.argv.slice(2)
     const { logLevel } = parseArgs(argv)

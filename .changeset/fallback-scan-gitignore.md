@@ -1,0 +1,9 @@
+---
+'vue-ts-lsp': patch
+---
+
+Keep the proxy's workspace fallback scans out of build artifacts. When vtsls answers a references or workspace-symbol request with too little (typically while the project is still loading), the proxy scans the workspace's source files itself. On a project with a gitignored directory of test reports and copied bundles, that scan walked 5,285 files instead of about 800 and spent 71 seconds on a single minified bundle, with every other request stalled behind it, before the request failed.
+
+- The scans skip what git ignores. Inside a git work tree the proxy asks git once per directory walk (`git ls-files --others --ignored --exclude-standard --directory`) and does not enter ignored directories or list ignored files; tracked files and untracked files that are not ignored are scanned as before. Fallback results therefore no longer include locations in gitignored paths. Claude Code already drops such locations from references and workspace-symbol results; for call hierarchy results, and for other clients, this is a change. Outside a work tree, or when `git` is missing, fails or does not answer within 2 seconds, the scans run as they did, and git is asked again a minute later. `ignoreDirectories` and the built-in skipped directories still apply on top.
+- The scans skip files over 512 KB that are not open: bundled and minified scripts, not source. A document the client has open is scanned whatever its size.
+- Finding the identifiers and symbols of a file now takes time proportional to its size. Converting each identifier's offset to a line and column re-read the file from the start, so building the identifier index took 6 seconds for a 313 KB bundle and 36 seconds for a 1.5 MB two-line one, and the reference scan of a 1.4 MB one-line bundle took 128 seconds. The two indexes now take about 50 and 110 milliseconds.

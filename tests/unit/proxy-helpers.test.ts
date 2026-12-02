@@ -11,13 +11,7 @@ import {
     findImportByLocalName
 } from '@src/helpers/imports.js'
 import { createDefinitionProbe, isInternalProbeUri } from '@src/helpers/probes.js'
-import {
-    findReferenceTargetAtPosition,
-    collectIdentifierReferencesInDocument,
-    collectReferenceTargetsForChanges,
-    getIdentifierIndex,
-    sweepIdentifierIndexCache
-} from '@src/helpers/references.js'
+import { findReferenceTargetAtPosition, collectIdentifierReferencesInDocument, getIdentifierIndex, sweepIdentifierIndexCache } from '@src/helpers/references.js'
 import { findScriptSymbolByName, normalizeDocumentSymbolKinds } from '@src/helpers/symbols.js'
 import { parseTsserverRequest, summarizeBridgeResponseBody } from '@src/helpers/tsserver.js'
 import { findVueTemplateComponentAtPosition, normalizeVueTemplateExpressionPosition, isVueTemplatePosition } from '@src/helpers/vue-template.js'
@@ -179,28 +173,6 @@ function runScenarioPreview(identifier: LineItemId) {
   return identifier
 }
 </script>
-`
-
-const EXPORTED_SIGNATURE_OLD = `export function modifySingleFeeUsingConditions(loanAmount: number) {
-  return loanAmount
-}
-`
-
-const EXPORTED_SIGNATURE_NEW = `export function modifySingleFeeUsingConditions(loanAmount: boolean) {
-  return loanAmount
-}
-`
-
-const PINIA_STORE_OLD = `export const useUiStore = defineStore('ui', () => {
-  const goToTab = (slug: 'details' | 'payment' | 'estimate') => slug
-  return { goToTab }
-})
-`
-
-const PINIA_STORE_NEW = `export const useUiStore = defineStore('ui', () => {
-  const goToTab = (slug: 'details' | 'payment') => slug
-  return { goToTab }
-})
 `
 
 describe('findVueImportAtPosition', () => {
@@ -419,9 +391,8 @@ describe('collectIdentifierReferencesInDocument', () => {
     })
 
     it('parses a document once for repeated identifier queries over the same text', () => {
-        // The dependent-diagnostics nudge queries up to 3 identifiers per file per
-        // edit; each query must not cost a fresh TS parse of the same text. Identity
-        // equality of the index proves the parse was reused.
+        // A query must not cost a fresh TS parse of text that was already parsed.
+        // Identity equality of the index proves the parse was reused.
         const text = 'const alpha = 1;\nconst beta = alpha + 1;\n'
         const first = getIdentifierIndex('file:///workspace/parse-once.ts', text)
         expect(getIdentifierIndex('file:///workspace/parse-once.ts', text)).toBe(first)
@@ -450,63 +421,6 @@ describe('collectIdentifierReferencesInDocument', () => {
         const updated = collectIdentifierReferencesInDocument(uri, 'const other = 1;\nconst alpha = other;\n', 'alpha')
         expect(updated).toHaveLength(1)
         expect(updated[0]?.range.start.line).toBe(1)
-    })
-})
-
-describe('collectReferenceTargetsForChanges', () => {
-    it('tracks exported function signature edits by the function symbol', () => {
-        expect(
-            collectReferenceTargetsForChanges('file:///workspace/helpers/fees.ts', EXPORTED_SIGNATURE_OLD, EXPORTED_SIGNATURE_NEW, [
-                {
-                    range: {
-                        start: { line: 0, character: 60 },
-                        end: { line: 0, character: 66 }
-                    },
-                    text: 'boolean'
-                }
-            ])
-        ).toMatchObject([
-            {
-                name: 'modifySingleFeeUsingConditions',
-                kind: 'function',
-                exported: true
-            }
-        ])
-    })
-
-    it('tracks nested store methods by the returned function symbol', () => {
-        expect(
-            collectReferenceTargetsForChanges('file:///workspace/stores/ui.ts', PINIA_STORE_OLD, PINIA_STORE_NEW, [
-                {
-                    range: {
-                        start: { line: 1, character: 48 },
-                        end: { line: 1, character: 59 }
-                    },
-                    text: ''
-                }
-            ])
-        ).toMatchObject([
-            {
-                name: 'goToTab',
-                kind: 'function',
-                exported: false
-            }
-        ])
-    })
-
-    it('infers changed targets for full-document replacements', () => {
-        expect(
-            collectReferenceTargetsForChanges('file:///workspace/helpers/fees.ts', EXPORTED_SIGNATURE_OLD, EXPORTED_SIGNATURE_NEW, [
-                {
-                    text: EXPORTED_SIGNATURE_NEW
-                }
-            ])
-        ).toMatchObject([
-            {
-                name: 'modifySingleFeeUsingConditions',
-                kind: 'function'
-            }
-        ])
     })
 })
 

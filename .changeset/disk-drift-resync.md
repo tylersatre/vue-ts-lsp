@@ -1,0 +1,5 @@
+---
+'vue-ts-lsp': minor
+---
+
+Notice when a file Claude Code has open changes on disk without an edit notification — a shell command, a `git checkout` or `git stash`, or a formatter hook that rewrites the file after an Edit — and re-sync vtsls and vue-language-server to the disk content. Hover, go-to-definition, references and diagnostics now reflect what is really in the file instead of the last text the client sent, and diagnostics for the re-synced content are published under the client's own document version so they are not dropped. The check runs before each request and on each document sync, and only for Claude Code (identified by `clientInfo.name` in `initialize`); other clients, which can hold unsaved buffers that legitimately differ from disk, are not checked for drift. One related change applies to every client: when the proxy itself opens a document from disk for a request on a file the client has not opened, it now drops a leading byte-order mark and decodes UTF-16LE files instead of reading them as UTF-8.

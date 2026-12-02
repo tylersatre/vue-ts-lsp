@@ -3,7 +3,7 @@ import type { Position } from 'vscode-languageserver-protocol'
 
 import type { VueImportTarget, ResolvedVueImportTarget } from './types.js'
 import { lineCharToOffset, offsetToPosition, distanceToRange } from './position-utils.js'
-import { findScriptBlockAtOffset, findFirstScriptBlock, findNodeAtOffset, collectParseTargets, getModuleSpecifier } from './ast-utils.js'
+import { findScriptBlockAtOffset, findFirstScriptBlock, findNodeAtOffset, getModuleSpecifier } from './ast-utils.js'
 
 interface ImportCandidate {
     target: VueImportTarget
@@ -110,30 +110,6 @@ export function findImportByLocalName(text: string, localName: string): VueImpor
 
     visit(sourceFile)
     return match
-}
-
-export function collectImportedModuleSpecifiers(uri: string, text: string): string[] {
-    const moduleSpecifiers: string[] = []
-    const seen = new Set<string>()
-
-    for (const target of collectParseTargets(uri, text)) {
-        const sourceFile = ts.createSourceFile(target.filename, target.content, ts.ScriptTarget.Latest, true, target.scriptKind)
-
-        const visit = (node: ts.Node): void => {
-            if (ts.isImportDeclaration(node)) {
-                const moduleSpecifier = getModuleSpecifier(node)
-                if (moduleSpecifier !== null && !seen.has(moduleSpecifier)) {
-                    seen.add(moduleSpecifier)
-                    moduleSpecifiers.push(moduleSpecifier)
-                }
-            }
-            ts.forEachChild(node, visit)
-        }
-
-        visit(sourceFile)
-    }
-
-    return moduleSpecifiers
 }
 
 function resolveImportTarget(text: string, position: Position, mode: 'vue' | 'file'): ResolvedVueImportTarget | null {

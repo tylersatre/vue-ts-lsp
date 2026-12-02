@@ -156,6 +156,64 @@ describe('DocumentStore', () => {
         expect(store.getAll().get('file://localhost/tmp/example.ts')?.content).toBe('const value = 2;')
         expect(store.getAll().has('file:///tmp/example.ts')).toBe(false)
     })
+
+    describe('a document closed after a re-sync from disk', () => {
+        const stamp = { mtimeMs: 1, ctimeMs: 1, size: 1 }
+
+        function closedAfterResync(store: DocumentStore, uri: string, clientVersion: number): number {
+            store.open(uri, 'vue', clientVersion, 'old')
+            const downstreamVersion = store.resyncFromDisk(uri, 'disk', stamp)!
+            store.close(uri)
+            return downstreamVersion
+        }
+
+        it('is opened again above the versions already sent downstream when the client reuses one', () => {
+            const store = new DocumentStore()
+            expect(closedAfterResync(store, 'file:///a.vue', 5)).toBe(6)
+
+            store.open('file:///a.vue', 'vue', 6, 'disk')
+
+            expect(store.get('file:///a.vue')).toEqual({ content: 'disk', version: 6, languageId: 'vue', downstreamVersion: 7 })
+            store.change('file:///a.vue', 7, [{ text: 'edited' }])
+            expect(store.getDownstreamVersion('file:///a.vue')).toBe(8)
+        })
+
+        it('keeps the client versions when they are above everything sent before, and forgets the closed document', () => {
+            const store = new DocumentStore()
+            closedAfterResync(store, 'file:///a.vue', 5)
+
+            store.open('file:///a.vue', 'vue', 7, 'disk')
+            store.close('file:///a.vue')
+            store.open('file:///a.vue', 'vue', 1, 'disk')
+
+            expect(store.get('file:///a.vue')).toEqual({ content: 'disk', version: 1, languageId: 'vue' })
+        })
+
+        it('leaves a document that was never re-synced alone after a close', () => {
+            const store = new DocumentStore()
+            store.open('file:///a.vue', 'vue', 5, 'old')
+            store.close('file:///a.vue')
+
+            store.open('file:///a.vue', 'vue', 5, 'old')
+
+            expect(store.get('file:///a.vue')).toEqual({ content: 'old', version: 5, languageId: 'vue' })
+        })
+
+        it('remembers a bounded number of closed documents, forgetting the one closed longest ago', () => {
+            const store = new DocumentStore()
+            closedAfterResync(store, 'file:///first.vue', 5)
+            closedAfterResync(store, 'file:///second.vue', 5)
+            for (let index = 0; index < 1023; index += 1) {
+                closedAfterResync(store, `file:///other${index}.vue`, 1)
+            }
+
+            store.open('file:///first.vue', 'vue', 6, 'disk')
+            store.open('file:///second.vue', 'vue', 6, 'disk')
+
+            expect(store.get('file:///first.vue')?.downstreamVersion).toBeUndefined()
+            expect(store.get('file:///second.vue')?.downstreamVersion).toBe(7)
+        })
+    })
 })
 
 describe('computeDocumentEnd', () => {

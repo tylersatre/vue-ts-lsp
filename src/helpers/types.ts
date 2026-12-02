@@ -72,8 +72,3 @@ export interface ReferenceTarget {
     range: Range
     selectionRange: Range
 }
-
-export interface TextDocumentContentChangeLike {
-    range?: Range
-    text: string
-}

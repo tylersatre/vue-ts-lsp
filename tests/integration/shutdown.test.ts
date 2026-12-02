@@ -104,6 +104,113 @@ describe('graceful shutdown', () => {
         expect(candidate.sendNotification).not.toHaveBeenCalledWith('initialized', {})
     })
 
+    it('exits 0, not 1, when a client shutdown interrupts the last allowed recovery attempt', async () => {
+        const upstream = createMockConnection()
+        const vtsls = createMockConnection()
+        const vueLs = createMockConnection()
+        const candidate = createMockConnection()
+        const initializing = createDeferred<void>()
+        candidate.sendRequest.mockImplementation(() => {
+            initializing.resolve()
+            return new Promise(() => {})
+        })
+        const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never)
+        setupProxy(upstream as unknown as MessageConnection, vtsls as unknown as MessageConnection, vueLs as unknown as MessageConnection, {
+            spawnVtsls: () => ({ conn: candidate as unknown as MessageConnection, kill: vi.fn() }),
+            delayMs: 0,
+            maxRestarts: 1
+        })
+        await upstream.triggerRequest('initialize', initParams)
+        vtsls.triggerClose()
+        await initializing.promise
+
+        // Stopping recovery fails the only attempt the budget allowed; that must not
+        // be mistaken for an unrecoverable child.
+        await upstream.triggerRequest('shutdown')
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        expect(exitSpy).not.toHaveBeenCalled()
+        expect(upstream.sendNotification).not.toHaveBeenCalledWith('window/showMessage', expect.anything())
+
+        upstream.triggerNotification('exit')
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        expect(exitSpy).toHaveBeenCalledOnce()
+        expect(exitSpy).toHaveBeenCalledWith(0)
+
+        exitSpy.mockRestore()
+    })
+
+    it('exits 0, not 1, and reports nothing when a client shutdown arrives while vue_ls recovery waits on vtsls recovery', async () => {
+        const upstream = createMockConnection()
+        const vtsls = createMockConnection()
+        const vueLs = createMockConnection()
+        const vtslsCandidate = createMockConnection()
+        const vtslsInitializing = createDeferred<void>()
+        vtslsCandidate.sendRequest.mockImplementation(() => {
+            vtslsInitializing.resolve()
+            return new Promise(() => {})
+        })
+        const spawnVueLs = vi.fn(() => createMockConnection() as unknown as MessageConnection)
+        const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never)
+        setupProxy(upstream as unknown as MessageConnection, vtsls as unknown as MessageConnection, vueLs as unknown as MessageConnection, {
+            spawnVtsls: () => ({ conn: vtslsCandidate as unknown as MessageConnection, kill: vi.fn() }),
+            spawnVueLs,
+            delayMs: 0,
+            maxRestarts: 1
+        })
+        await upstream.triggerRequest('initialize', initParams)
+        vtsls.triggerClose()
+        vueLs.triggerClose()
+        await vtslsInitializing.promise
+        // vue_ls is now past its restart delay, parked on the vtsls recovery chain.
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        expect(spawnVueLs).not.toHaveBeenCalled()
+
+        await upstream.triggerRequest('shutdown')
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        expect(exitSpy).not.toHaveBeenCalled()
+        expect(spawnVueLs).not.toHaveBeenCalled()
+        expect(upstream.sendNotification).not.toHaveBeenCalledWith('window/showMessage', expect.anything())
+
+        upstream.triggerNotification('exit')
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        expect(exitSpy).toHaveBeenCalledOnce()
+        expect(exitSpy).toHaveBeenCalledWith(0)
+        expect(upstream.sendNotification).not.toHaveBeenCalledWith('window/showMessage', expect.anything())
+
+        exitSpy.mockRestore()
+    })
+
+    it('exits 0, not 1, when children with no restart budget close after a client shutdown', async () => {
+        const upstream = createMockConnection()
+        const vtsls = createMockConnection()
+        const vueLs = createMockConnection()
+        const spawnVtsls = vi.fn(() => createMockConnection() as unknown as MessageConnection)
+        const spawnVueLs = vi.fn(() => createMockConnection() as unknown as MessageConnection)
+        const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never)
+        setupProxy(upstream as unknown as MessageConnection, vtsls as unknown as MessageConnection, vueLs as unknown as MessageConnection, {
+            spawnVtsls,
+            spawnVueLs,
+            delayMs: 0,
+            maxRestarts: 0
+        })
+        await upstream.triggerRequest('initialize', initParams)
+
+        await upstream.triggerRequest('shutdown')
+        vtsls.triggerClose()
+        vueLs.triggerClose()
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        expect(exitSpy).not.toHaveBeenCalled()
+
+        upstream.triggerNotification('exit')
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        expect(spawnVtsls).not.toHaveBeenCalled()
+        expect(spawnVueLs).not.toHaveBeenCalled()
+        expect(exitSpy).toHaveBeenCalledOnce()
+        expect(exitSpy).toHaveBeenCalledWith(0)
+
+        exitSpy.mockRestore()
+    })
+
     it('shares child shutdown across duplicate shutdown requests', async () => {
         const upstream = createMockConnection()
         const vtsls = createMockConnection()

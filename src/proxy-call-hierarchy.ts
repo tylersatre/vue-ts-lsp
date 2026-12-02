@@ -1,6 +1,6 @@
 import type { Range } from 'vscode-languageserver-protocol'
 import type { ProxyContext } from './proxy-context.js'
-import type { CallHierarchyItemLike } from './proxy-types.js'
+import { ChildServerLostError, type CallHierarchyItemLike } from './proxy-types.js'
 import {
     isVueUri,
     isLocation,
@@ -11,7 +11,7 @@ import {
     itemKey,
     mergeIncomingCallResults
 } from './proxy-utils.js'
-import { safeSendNotification, sendDownstreamRequest, summarizeResultCount } from './proxy-communication.js'
+import { openTemporaryVtslsDocument, sendDownstreamRequest, summarizeResultCount } from './proxy-communication.js'
 import { getDocumentText } from './proxy-workspace.js'
 import { requestWithReferenceFallback } from './proxy-references.js'
 import { extractRequestPosition } from './helpers/identifiers.js'
@@ -21,6 +21,7 @@ import { isInternalProbeUri } from './helpers/probes.js'
 import { normalizeDefinitionResult, preferDefinitionResult } from './helpers/definitions.js'
 import { findBestSymbolAtPosition, findSymbolByName, findScriptSymbolByName } from './helpers/symbols.js'
 import { extractVueOutgoingCalls } from './helpers/vue-template.js'
+import { RequestDeadlineExceededError, type RequestDeadline } from './helpers/request-deadline.js'
 import * as logger from './logger.js'
 
 export function toCallHierarchyItem(symbol: {
@@ -45,9 +46,10 @@ export async function requestWithPrepareCallHierarchyFallback(
     ctx: ProxyContext,
     params: unknown,
     target: 'vtsls' | 'vue_ls',
-    requestUri: string | null
+    requestUri: string | null,
+    deadline: RequestDeadline
 ): Promise<unknown> {
-    const initialResult = await sendDownstreamRequest(ctx, target, 'textDocument/prepareCallHierarchy', params)
+    const initialResult = await sendDownstreamRequest(ctx, target, 'textDocument/prepareCallHierarchy', params, { deadline })
     if (target !== 'vtsls' || requestUri === null || !isVueUri(requestUri) || summarizeResultCount(initialResult) > 0) {
         return initialResult
     }
@@ -59,7 +61,7 @@ export async function requestWithPrepareCallHierarchyFallback(
 
     const requestText = getDocumentText(ctx, requestUri)
     const symbolName = requestText === null ? null : extractIdentifierAtPosition(requestText, position)
-    const definitionResult = normalizeDefinitionResult(await sendDownstreamRequest(ctx, 'vtsls', 'textDocument/definition', params))
+    const definitionResult = normalizeDefinitionResult(await sendDownstreamRequest(ctx, 'vtsls', 'textDocument/definition', params, { deadline }))
     const preferredDefinition = preferDefinitionResult(requestUri, definitionResult, ctx.savedInitParams?.rootUri ?? null)
     const locations = (Array.isArray(preferredDefinition) ? preferredDefinition : [preferredDefinition])
         .filter(isLocation)
@@ -67,7 +69,17 @@ export async function requestWithPrepareCallHierarchyFallback(
 
     for (const location of locations) {
         const targetText = getDocumentText(ctx, location.uri)
-        const symbols = await requestDocumentSymbols(ctx, location.uri)
+        let symbols: unknown = null
+        try {
+            symbols = await requestDocumentSymbols(ctx, location.uri, deadline)
+        } catch (err: unknown) {
+            // With vue_ls lost there are no symbols to be had for a .vue target; that
+            // is "nothing here", so the remaining targets still get their turn.
+            if (!(err instanceof ChildServerLostError)) {
+                throw err
+            }
+            logger.debug('proxy', `textDocument/prepareCallHierarchy fallback symbols uri=${location.uri} unavailable: ${err.message}`)
+        }
         const symbol =
             (symbolName === null || targetText === null ? null : findScriptSymbolByName(targetText, symbolName, location.uri)) ??
             (symbolName === null ? null : findSymbolByName(symbols, symbolName, location.uri)) ??
@@ -76,24 +88,24 @@ export async function requestWithPrepareCallHierarchyFallback(
             continue
         }
 
-        const temporarilyOpened = ctx.documentStore.get(symbol.uri) === undefined && targetText !== null
-        if (temporarilyOpened) {
-            safeSendNotification(ctx.currentVtsls, 'textDocument/didOpen', {
-                textDocument: {
-                    uri: symbol.uri,
-                    languageId: languageIdForUri(symbol.uri),
-                    version: 1,
-                    text: targetText
-                }
-            })
-            logger.debug('proxy', `textDocument/prepareCallHierarchy fallback opened target uri=${symbol.uri}`)
-        }
+        // Checked before the target is opened: nothing is sent for it after the deadline.
+        deadline.throwIfExpired()
+        const releaseTarget =
+            targetText === null
+                ? null
+                : openTemporaryVtslsDocument(ctx, symbol.uri, languageIdForUri(symbol.uri), targetText, 'textDocument/prepareCallHierarchy fallback')
 
         try {
-            const prepared = await sendDownstreamRequest(ctx, 'vtsls', 'textDocument/prepareCallHierarchy', {
-                textDocument: { uri: symbol.uri },
-                position: symbol.selectionRange.start
-            })
+            const prepared = await sendDownstreamRequest(
+                ctx,
+                'vtsls',
+                'textDocument/prepareCallHierarchy',
+                {
+                    textDocument: { uri: symbol.uri },
+                    position: symbol.selectionRange.start
+                },
+                { deadline }
+            )
             if (summarizeResultCount(prepared) > 0) {
                 logger.debug(
                     'proxy',
@@ -102,11 +114,7 @@ export async function requestWithPrepareCallHierarchyFallback(
                 return prepared
             }
         } finally {
-            if (temporarilyOpened) {
-                safeSendNotification(ctx.currentVtsls, 'textDocument/didClose', {
-                    textDocument: { uri: symbol.uri }
-                })
-            }
+            releaseTarget?.()
         }
 
         const synthetic = toCallHierarchyItem(symbol)
@@ -121,7 +129,12 @@ export async function requestWithPrepareCallHierarchyFallback(
     return initialResult
 }
 
-export async function buildIncomingCallFallback(ctx: ProxyContext, params: unknown, includeSameFileReferences: boolean): Promise<unknown[]> {
+export async function buildIncomingCallFallback(
+    ctx: ProxyContext,
+    params: unknown,
+    includeSameFileReferences: boolean,
+    deadline: RequestDeadline
+): Promise<unknown[]> {
     if (params === null || typeof params !== 'object' || !('item' in params) || !isCallHierarchyItem((params as { item: unknown }).item)) {
         return []
     }
@@ -135,25 +148,37 @@ export async function buildIncomingCallFallback(ctx: ProxyContext, params: unkno
             context: { includeDeclaration: false }
         },
         'vtsls',
-        item.uri
+        item.uri,
+        deadline
     )
     const locations = (Array.isArray(references) ? references.filter(isLocation).filter((location) => !isInternalProbeUri(location.uri)) : []).filter(
         (location) => includeSameFileReferences || location.uri !== item.uri
     )
     const grouped = new Map<string, { from: CallHierarchyItemLike; fromRanges: Range[] }>()
+    // One documentSymbol request per file, however many references it holds. A file
+    // whose symbols could not be fetched is not asked again: its references keep the
+    // file-level item.
+    const symbolsByUri = new Map<string, unknown>()
 
     for (const location of locations) {
         let from = buildSyntheticItem(location.uri, basenameFromUri(location.uri), 2, location.range)
 
-        try {
-            const symbols = await requestDocumentSymbols(ctx, location.uri)
-            const match = findBestSymbolAtPosition(symbols, location.range.start, location.uri)
-            if (match !== null) {
-                from = toCallHierarchyItem(match)
+        if (!symbolsByUri.has(location.uri)) {
+            let symbols: unknown = null
+            try {
+                symbols = await requestDocumentSymbols(ctx, location.uri, deadline)
+            } catch (err: unknown) {
+                if (err instanceof RequestDeadlineExceededError) {
+                    throw err
+                }
+                const msg = err instanceof Error ? err.message : String(err)
+                logger.debug('proxy', `callHierarchy/incomingCalls fallback symbols uri=${location.uri} ERROR: ${msg}`)
             }
-        } catch (err: unknown) {
-            const msg = err instanceof Error ? err.message : String(err)
-            logger.debug('proxy', `callHierarchy/incomingCalls fallback symbols uri=${location.uri} ERROR: ${msg}`)
+            symbolsByUri.set(location.uri, symbols)
+        }
+        const match = findBestSymbolAtPosition(symbolsByUri.get(location.uri), location.range.start, location.uri)
+        if (match !== null) {
+            from = toCallHierarchyItem(match)
         }
 
         const key = itemKey(from)
@@ -166,7 +191,7 @@ export async function buildIncomingCallFallback(ctx: ProxyContext, params: unkno
     return Array.from(grouped.values())
 }
 
-export async function buildOutgoingCallFallback(ctx: ProxyContext, params: unknown): Promise<unknown[]> {
+export async function buildOutgoingCallFallback(ctx: ProxyContext, params: unknown, deadline: RequestDeadline): Promise<unknown[]> {
     if (params === null || typeof params !== 'object' || !('item' in params) || !isCallHierarchyItem((params as { item: unknown }).item)) {
         return []
     }
@@ -185,8 +210,11 @@ export async function buildOutgoingCallFallback(ctx: ProxyContext, params: unkno
 
     let symbols: unknown = null
     try {
-        symbols = await requestDocumentSymbols(ctx, item.uri)
+        symbols = await requestDocumentSymbols(ctx, item.uri, deadline)
     } catch (err: unknown) {
+        if (err instanceof RequestDeadlineExceededError) {
+            throw err
+        }
         const msg = err instanceof Error ? err.message : String(err)
         logger.debug('proxy', `callHierarchy/outgoingCalls fallback symbols uri=${item.uri} ERROR: ${msg}`)
     }
@@ -210,15 +238,16 @@ export async function requestWithCallHierarchyFallback(
     method: 'callHierarchy/incomingCalls' | 'callHierarchy/outgoingCalls',
     params: unknown,
     target: 'vtsls' | 'vue_ls',
-    requestUri: string | null
+    requestUri: string | null,
+    deadline: RequestDeadline
 ): Promise<unknown> {
-    const initialResult = await sendDownstreamRequest(ctx, target, method, params)
+    const initialResult = await sendDownstreamRequest(ctx, target, method, params, { deadline })
     if (target !== 'vtsls' || requestUri === null) {
         return initialResult
     }
 
     if (method === 'callHierarchy/incomingCalls') {
-        const fallback = await buildIncomingCallFallback(ctx, params, summarizeResultCount(initialResult) === 0)
+        const fallback = await buildIncomingCallFallback(ctx, params, summarizeResultCount(initialResult) === 0, deadline)
         return fallback.length > 0 ? mergeIncomingCallResults(initialResult, fallback) : initialResult
     }
 
@@ -226,6 +255,6 @@ export async function requestWithCallHierarchyFallback(
         return initialResult
     }
 
-    const fallback = await buildOutgoingCallFallback(ctx, params)
+    const fallback = await buildOutgoingCallFallback(ctx, params, deadline)
     return fallback.length > 0 ? fallback : initialResult
 }

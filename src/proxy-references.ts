@@ -1,13 +1,13 @@
-import { pathToFileURL } from 'node:url'
 import type { Range } from 'vscode-languageserver-protocol'
 import type { ProxyContext } from './proxy-context.js'
 import type { LspLocation } from './proxy-types.js'
 import { isLocation } from './proxy-utils.js'
 import { sendDownstreamRequest } from './proxy-communication.js'
-import { getWorkspaceRootPath, listWorkspaceSourceFiles, getDocumentText, collectWorkspaceImporterUris } from './proxy-workspace.js'
+import { getWorkspaceRootPath, getDocumentText, WorkspaceScanSlice, forEachWorkspaceSourceFileSliced } from './proxy-workspace.js'
 import { isInternalProbeUri } from './helpers/probes.js'
 import { findReferenceTargetAtPosition, collectIdentifierReferencesInDocument } from './helpers/references.js'
 import { extractRequestPosition } from './helpers/identifiers.js'
+import type { RequestDeadline } from './helpers/request-deadline.js'
 import * as logger from './logger.js'
 
 function locationKey(location: LspLocation): string {
@@ -54,18 +54,20 @@ export function isSuspiciousReferenceResult(requestUri: string, targetKind: stri
     return false
 }
 
-function collectReferencesFromUris(
+type ReferenceLocationFilter = (uri: string, location: LspLocation) => boolean
+
+/** Collects the references to `targetName` one document at a time, without duplicates. */
+function createReferenceCollector(
     ctx: ProxyContext,
-    uris: Iterable<string>,
     targetName: string,
-    excludeLocation?: (uri: string, location: LspLocation) => boolean
-): LspLocation[] {
-    const results: LspLocation[] = []
+    excludeLocation?: ReferenceLocationFilter
+): { locations: LspLocation[]; addDocument: (uri: string) => void } {
+    const locations: LspLocation[] = []
     const seen = new Set<string>()
-    for (const uri of uris) {
+    const addDocument = (uri: string): void => {
         const text = getDocumentText(ctx, uri)
         if (text === null) {
-            continue
+            return
         }
 
         for (const location of collectIdentifierReferencesInDocument(uri, text, targetName)) {
@@ -78,27 +80,16 @@ function collectReferencesFromUris(
                 continue
             }
             seen.add(key)
-            results.push(location)
+            locations.push(location)
         }
     }
 
-    return results
+    return { locations, addDocument }
 }
 
-export function buildWorkspaceReferenceFallback(
-    ctx: ProxyContext,
-    requestUri: string,
-    targetName: string,
-    includeDeclaration: boolean,
-    declarationRange: Range | null
-): LspLocation[] {
-    const workspaceRootPath = getWorkspaceRootPath(ctx)
-    if (workspaceRootPath === null) {
-        return []
-    }
-
-    const uris = listWorkspaceSourceFiles(ctx, workspaceRootPath).map((filePath) => pathToFileURL(filePath).href)
-    return collectReferencesFromUris(ctx, uris, targetName, (uri, location) => {
+/** Leaves the declaration itself out of the fallback unless the request asked for it. */
+function excludeDeclarationLocation(requestUri: string, includeDeclaration: boolean, declarationRange: Range | null): ReferenceLocationFilter {
+    return (uri, location) => {
         const isDeclaration =
             declarationRange !== null &&
             uri === requestUri &&
@@ -107,20 +98,47 @@ export function buildWorkspaceReferenceFallback(
             location.range.end.line === declarationRange.end.line &&
             location.range.end.character === declarationRange.end.character
         return !includeDeclaration && isDeclaration
-    })
+    }
 }
 
-export function buildWorkspaceImporterReferenceFallback(ctx: ProxyContext, requestUri: string, targetName: string): LspLocation[] {
-    return collectReferencesFromUris(ctx, collectWorkspaceImporterUris(ctx, requestUri), targetName)
+/**
+ * The references to `targetName` in every workspace source file, in listing order, for a
+ * client request: scanned in time slices that leave the event loop free in between.
+ * Rejects with the deadline error when the deadline passes; a partial scan is never
+ * returned.
+ */
+export async function buildWorkspaceReferenceFallbackSliced(
+    ctx: ProxyContext,
+    requestUri: string,
+    targetName: string,
+    includeDeclaration: boolean,
+    declarationRange: Range | null,
+    deadline: RequestDeadline
+): Promise<LspLocation[]> {
+    const workspaceRootPath = getWorkspaceRootPath(ctx)
+    if (workspaceRootPath === null) {
+        return []
+    }
+
+    const collector = createReferenceCollector(ctx, targetName, excludeDeclarationLocation(requestUri, includeDeclaration, declarationRange))
+    await forEachWorkspaceSourceFileSliced(
+        ctx,
+        workspaceRootPath,
+        new WorkspaceScanSlice(deadline),
+        `textDocument/references fallback scan symbol=${targetName}`,
+        collector.addDocument
+    )
+    return collector.locations
 }
 
 export async function requestWithReferenceFallback(
     ctx: ProxyContext,
     params: unknown,
     target: 'vtsls' | 'vue_ls',
-    requestUri: string | null
+    requestUri: string | null,
+    deadline: RequestDeadline
 ): Promise<unknown> {
-    const initialResult = await sendDownstreamRequest(ctx, target, 'textDocument/references', params)
+    const initialResult = await sendDownstreamRequest(ctx, target, 'textDocument/references', params, { deadline })
     if (target !== 'vtsls' || requestUri === null) {
         return initialResult
     }
@@ -150,7 +168,14 @@ export async function requestWithReferenceFallback(
         typeof params === 'object' &&
         'context' in params &&
         (params as { context?: { includeDeclaration?: boolean } }).context?.includeDeclaration === true
-    let fallbackLocations = buildWorkspaceReferenceFallback(ctx, requestUri, referenceTarget.name, includeDeclaration, referenceTarget.selectionRange)
+    let fallbackLocations = await buildWorkspaceReferenceFallbackSliced(
+        ctx,
+        requestUri,
+        referenceTarget.name,
+        includeDeclaration,
+        referenceTarget.selectionRange,
+        deadline
+    )
     if (initialLocations.length > 0) {
         fallbackLocations = fallbackLocations.filter((location) => location.uri !== requestUri)
     }

@@ -458,6 +458,9 @@ describe('document synchronization forwarding', () => {
         })
         await vi.advanceTimersByTimeAsync(100)
 
+        // totals.ts was opened just before the edit, so its own nudge comes due first
+        // and sends the request; it goes out after the edit and lists every open
+        // document, which leaves nothing for the nudge of estimates.ts to add.
         expect(vtslsConn.sendRequest).toHaveBeenCalledWith('workspace/executeCommand', {
             command: 'typescript.tsserverRequest',
             arguments: [
@@ -465,9 +468,9 @@ describe('document synchronization forwarding', () => {
                 {
                     delay: 0,
                     files: [
+                        '/workspace/stores/totals.ts',
                         '/workspace/stores/estimates.ts',
                         '/workspace/components/LoanAmount.vue',
-                        '/workspace/stores/totals.ts',
                         '/workspace/components/PropertyDetails.vue'
                     ]
                 },
@@ -481,9 +484,9 @@ describe('document synchronization forwarding', () => {
         vi.useRealTimers()
     })
 
-    it('nudges dependent caller files after script edits using changed-symbol references', async () => {
+    it('sends one diagnostics request and looks up no references after a script edit', async () => {
         vi.useFakeTimers()
-        vtslsConn.sendRequest.mockImplementation(async (method: string, params?: unknown) => {
+        vtslsConn.sendRequest.mockImplementation(async (method: string) => {
             if (method === 'initialize') return { capabilities: {} }
             if (method === 'textDocument/references') {
                 return [
@@ -492,13 +495,6 @@ describe('document synchronization forwarding', () => {
                         range: {
                             start: { line: 12, character: 4 },
                             end: { line: 12, character: 33 }
-                        }
-                    },
-                    {
-                        uri: 'file:///workspace/components/fees/LenderFeeTester.vue',
-                        range: {
-                            start: { line: 24, character: 10 },
-                            end: { line: 24, character: 39 }
                         }
                     }
                 ]
@@ -530,17 +526,10 @@ describe('document synchronization forwarding', () => {
         await vi.runAllTimersAsync()
         await Promise.resolve()
 
-        expect(vtslsConn.sendRequest.mock.calls.filter(([method]) => method === 'textDocument/references')).toEqual([
-            [
-                'textDocument/references',
-                {
-                    textDocument: { uri: 'file:///workspace/helpers/fees.ts' },
-                    position: { line: 0, character: 16 },
-                    context: { includeDeclaration: false }
-                }
-            ]
-        ])
-
+        // tsserver reports diagnostics only for open files and stops a request at the
+        // first one that is not, so files that use the edited symbol are not looked
+        // up: the open ones are in the request already.
+        expect(vtslsConn.sendRequest.mock.calls.filter(([method]) => method === 'textDocument/references')).toEqual([])
         expect(vtslsConn.sendRequest.mock.calls.filter(([method]) => method === 'workspace/executeCommand')).toEqual([
             [
                 'workspace/executeCommand',
@@ -558,242 +547,13 @@ describe('document synchronization forwarding', () => {
                         }
                     ]
                 }
-            ],
-            [
-                'workspace/executeCommand',
-                {
-                    command: 'typescript.tsserverRequest',
-                    arguments: [
-                        'geterr',
-                        {
-                            delay: 0,
-                            files: ['/workspace/helpers/fees.ts', '/workspace/pinia/estimates.ts', '/workspace/components/fees/LenderFeeTester.vue']
-                        },
-                        {
-                            isAsync: true,
-                            lowPriority: true
-                        }
-                    ]
-                }
             ]
         ])
 
         vi.useRealTimers()
     })
 
-    it('uses module importers before broad identifier scans for exported helper functions', async () => {
-        vi.useFakeTimers()
-        const tempWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-ts-lsp-importer-fallback-fees-'))
-        const workspaceUri = pathToFileURL(tempWorkspace).href
-        const helperPath = path.join(tempWorkspace, 'helpers', 'fees.ts')
-        const importerPath = path.join(tempWorkspace, 'pinia', 'estimates.ts')
-        const noisePath = path.join(tempWorkspace, 'components', 'siteadmin', 'ImportBranches.vue')
-        fs.mkdirSync(path.dirname(helperPath), { recursive: true })
-        fs.mkdirSync(path.dirname(importerPath), { recursive: true })
-        fs.mkdirSync(path.dirname(noisePath), { recursive: true })
-        fs.writeFileSync(helperPath, 'export function modifySingleFeeUsingConditions(loanAmount: number) {\n  return loanAmount\n}\n')
-        fs.writeFileSync(
-            importerPath,
-            "import { modifySingleFeeUsingConditions } from '../helpers/fees'\n\nexport const preview = modifySingleFeeUsingConditions(42)\n"
-        )
-        fs.writeFileSync(
-            noisePath,
-            '<script setup lang="ts">\nconst modifySingleFeeUsingConditions = (value: string) => value\nmodifySingleFeeUsingConditions(\'noise\')\n</script>\n'
-        )
-
-        try {
-            const localUpstream = createMockConnection()
-            const localVtsls = createMockConnection()
-            const localVueLs = createMockConnection()
-            localVtsls.sendRequest.mockImplementation(async (method: string) => {
-                if (method === 'initialize') return { capabilities: {} }
-                if (method === 'textDocument/references') {
-                    return []
-                }
-                if (method === 'workspace/executeCommand') return { body: null }
-                return { capabilities: {} }
-            })
-
-            setupProxy(localUpstream as unknown as MessageConnection, localVtsls as unknown as MessageConnection, localVueLs as unknown as MessageConnection)
-            await localUpstream.triggerRequest('initialize', {
-                rootUri: workspaceUri,
-                workspaceFolders: [{ uri: workspaceUri, name: 'workspace' }],
-                capabilities: {}
-            })
-
-            localUpstream.triggerNotification('textDocument/didOpen', {
-                textDocument: {
-                    uri: pathToFileURL(helperPath).href,
-                    languageId: 'typescript',
-                    version: 1,
-                    text: fs.readFileSync(helperPath, 'utf8')
-                }
-            })
-            localVtsls.sendRequest.mockClear()
-
-            localUpstream.triggerNotification('textDocument/didChange', {
-                textDocument: { uri: pathToFileURL(helperPath).href, version: 2 },
-                contentChanges: [
-                    {
-                        text: 'export function modifySingleFeeUsingConditions(loanAmount: boolean) {\n  return loanAmount\n}\n'
-                    }
-                ]
-            })
-
-            await vi.runAllTimersAsync()
-            await Promise.resolve()
-
-            expect(localVtsls.sendRequest.mock.calls.filter(([method]) => method === 'workspace/executeCommand')).toEqual([
-                [
-                    'workspace/executeCommand',
-                    {
-                        command: 'typescript.tsserverRequest',
-                        arguments: [
-                            'geterr',
-                            {
-                                delay: 0,
-                                files: [helperPath]
-                            },
-                            {
-                                isAsync: true,
-                                lowPriority: true
-                            }
-                        ]
-                    }
-                ],
-                [
-                    'workspace/executeCommand',
-                    {
-                        command: 'typescript.tsserverRequest',
-                        arguments: [
-                            'geterr',
-                            {
-                                delay: 0,
-                                files: [helperPath, importerPath]
-                            },
-                            {
-                                isAsync: true,
-                                lowPriority: true
-                            }
-                        ]
-                    }
-                ]
-            ])
-        } finally {
-            fs.rmSync(tempWorkspace, { recursive: true, force: true })
-            vi.useRealTimers()
-        }
-    })
-
-    it('uses module importers before broad identifier scans for store action diagnostics', async () => {
-        vi.useFakeTimers()
-        const tempWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-ts-lsp-importer-fallback-ui-'))
-        const workspaceUri = pathToFileURL(tempWorkspace).href
-        const storePath = path.join(tempWorkspace, 'pinia', 'ui.ts')
-        const importerPath = path.join(tempWorkspace, 'components', 'ProgressBar.vue')
-        const noisePath = path.join(tempWorkspace, 'components', 'siteadmin', 'ImportBranches.vue')
-        const assetPath = path.join(tempWorkspace, 'tests-playwright', 'playwright-report', 'trace', 'assets', 'codeMirrorModule.js')
-        fs.mkdirSync(path.dirname(storePath), { recursive: true })
-        fs.mkdirSync(path.dirname(importerPath), { recursive: true })
-        fs.mkdirSync(path.dirname(noisePath), { recursive: true })
-        fs.mkdirSync(path.dirname(assetPath), { recursive: true })
-        fs.writeFileSync(
-            storePath,
-            "export const useUiStore = () => {\n  const goToTab = function (slug: 'details' | 'payment' | 'estimate') {\n    return slug\n  }\n\n  return {\n    goToTab,\n  }\n}\n"
-        )
-        fs.writeFileSync(
-            importerPath,
-            '<template>\n  <button @click="uiStore.goToTab(\'estimate\')">Estimate</button>\n</template>\n\n<script setup lang="ts">\nimport { useUiStore } from \'../pinia/ui\'\nconst uiStore = useUiStore()\n</script>\n'
-        )
-        fs.writeFileSync(noisePath, '<script setup lang="ts">\nconst goToTab = (value: string) => value\ngoToTab(\'archive\')\n</script>\n')
-        fs.writeFileSync(assetPath, "export function goToTab(value) { return value }\ngoToTab('noise')\n")
-
-        try {
-            const localUpstream = createMockConnection()
-            const localVtsls = createMockConnection()
-            const localVueLs = createMockConnection()
-            localVtsls.sendRequest.mockImplementation(async (method: string) => {
-                if (method === 'initialize') return { capabilities: {} }
-                if (method === 'textDocument/references') {
-                    return []
-                }
-                if (method === 'workspace/executeCommand') return { body: null }
-                return { capabilities: {} }
-            })
-
-            setupProxy(localUpstream as unknown as MessageConnection, localVtsls as unknown as MessageConnection, localVueLs as unknown as MessageConnection)
-            await localUpstream.triggerRequest('initialize', {
-                rootUri: workspaceUri,
-                workspaceFolders: [{ uri: workspaceUri, name: 'workspace' }],
-                capabilities: {}
-            })
-
-            localUpstream.triggerNotification('textDocument/didOpen', {
-                textDocument: {
-                    uri: pathToFileURL(storePath).href,
-                    languageId: 'typescript',
-                    version: 1,
-                    text: fs.readFileSync(storePath, 'utf8')
-                }
-            })
-            localVtsls.sendRequest.mockClear()
-
-            localUpstream.triggerNotification('textDocument/didChange', {
-                textDocument: { uri: pathToFileURL(storePath).href, version: 2 },
-                contentChanges: [
-                    {
-                        text: "export const useUiStore = () => {\n  const goToTab = function (slug: 'details' | 'payment') {\n    return slug\n  }\n\n  return {\n    goToTab,\n  }\n}\n"
-                    }
-                ]
-            })
-
-            await vi.runAllTimersAsync()
-            await Promise.resolve()
-
-            expect(localVtsls.sendRequest.mock.calls.filter(([method]) => method === 'workspace/executeCommand')).toEqual([
-                [
-                    'workspace/executeCommand',
-                    {
-                        command: 'typescript.tsserverRequest',
-                        arguments: [
-                            'geterr',
-                            {
-                                delay: 0,
-                                files: [storePath]
-                            },
-                            {
-                                isAsync: true,
-                                lowPriority: true
-                            }
-                        ]
-                    }
-                ],
-                [
-                    'workspace/executeCommand',
-                    {
-                        command: 'typescript.tsserverRequest',
-                        arguments: [
-                            'geterr',
-                            {
-                                delay: 0,
-                                files: [storePath, importerPath]
-                            },
-                            {
-                                isAsync: true,
-                                lowPriority: true
-                            }
-                        ]
-                    }
-                ]
-            ])
-        } finally {
-            fs.rmSync(tempWorkspace, { recursive: true, force: true })
-            vi.useRealTimers()
-        }
-    })
-
     it('applies ignoreDirectories from .claude/vue-ts-lsp.json to workspace fallback scans', async () => {
-        vi.useFakeTimers()
         const tempWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-ts-lsp-ignore-dirs-'))
         const workspaceUri = pathToFileURL(tempWorkspace).href
         const storePath = path.join(tempWorkspace, 'pinia', 'ui.ts')
@@ -845,59 +605,22 @@ describe('document synchronization forwarding', () => {
                     text: fs.readFileSync(storePath, 'utf8')
                 }
             })
-            localVtsls.sendRequest.mockClear()
 
-            localUpstream.triggerNotification('textDocument/didChange', {
-                textDocument: { uri: pathToFileURL(storePath).href, version: 2 },
-                contentChanges: [
-                    {
-                        text: 'export function currentTab(tab: boolean) {\n  return tab\n}\n'
-                    }
-                ]
+            // vtsls finds nothing, so the proxy scans the workspace for the identifier.
+            const references = await localUpstream.triggerRequest('textDocument/references', {
+                textDocument: { uri: pathToFileURL(storePath).href },
+                position: { line: 0, character: 16 },
+                context: { includeDeclaration: false }
             })
 
-            await vi.runAllTimersAsync()
-            await Promise.resolve()
-
-            expect(localVtsls.sendRequest.mock.calls.filter(([method]) => method === 'workspace/executeCommand')).toEqual([
-                [
-                    'workspace/executeCommand',
-                    {
-                        command: 'typescript.tsserverRequest',
-                        arguments: [
-                            'geterr',
-                            {
-                                delay: 0,
-                                files: [storePath]
-                            },
-                            {
-                                isAsync: true,
-                                lowPriority: true
-                            }
-                        ]
-                    }
-                ],
-                [
-                    'workspace/executeCommand',
-                    {
-                        command: 'typescript.tsserverRequest',
-                        arguments: [
-                            'geterr',
-                            {
-                                delay: 0,
-                                files: [storePath, componentPath]
-                            },
-                            {
-                                isAsync: true,
-                                lowPriority: true
-                            }
-                        ]
-                    }
-                ]
+            expect(references).toEqual([
+                {
+                    uri: pathToFileURL(componentPath).href,
+                    range: { start: { line: 1, character: 14 }, end: { line: 1, character: 24 } }
+                }
             ])
         } finally {
             fs.rmSync(tempWorkspace, { recursive: true, force: true })
-            vi.useRealTimers()
         }
     })
 
@@ -951,71 +674,6 @@ describe('document synchronization forwarding', () => {
         } finally {
             fs.rmSync(tempWorkspace, { recursive: true, force: true })
         }
-    })
-
-    it('skips dependent caller nudges when changed-symbol references stay within the edited file', async () => {
-        vi.useFakeTimers()
-        vtslsConn.sendRequest.mockImplementation(async (method: string) => {
-            if (method === 'initialize') return { capabilities: {} }
-            if (method === 'textDocument/references') {
-                return [
-                    {
-                        uri: 'file:///workspace/helpers/fees.ts',
-                        range: {
-                            start: { line: 0, character: 16 },
-                            end: { line: 0, character: 45 }
-                        }
-                    }
-                ]
-            }
-            if (method === 'workspace/executeCommand') return { body: null }
-            return { capabilities: {} }
-        })
-        await upstream.triggerRequest('initialize', initParams)
-
-        upstream.triggerNotification('textDocument/didOpen', {
-            textDocument: {
-                uri: 'file:///workspace/helpers/fees.ts',
-                languageId: 'typescript',
-                version: 1,
-                text: 'export function modifySingleFeeUsingConditions(loanAmount: number) {\n  return loanAmount\n}\n'
-            }
-        })
-        vtslsConn.sendRequest.mockClear()
-
-        upstream.triggerNotification('textDocument/didChange', {
-            textDocument: { uri: 'file:///workspace/helpers/fees.ts', version: 2 },
-            contentChanges: [
-                {
-                    text: 'export function modifySingleFeeUsingConditions(loanAmount: boolean) {\n  return loanAmount\n}\n'
-                }
-            ]
-        })
-
-        await vi.runAllTimersAsync()
-        await Promise.resolve()
-
-        expect(vtslsConn.sendRequest.mock.calls.filter(([method]) => method === 'workspace/executeCommand')).toEqual([
-            [
-                'workspace/executeCommand',
-                {
-                    command: 'typescript.tsserverRequest',
-                    arguments: [
-                        'geterr',
-                        {
-                            delay: 0,
-                            files: ['/workspace/helpers/fees.ts']
-                        },
-                        {
-                            isAsync: true,
-                            lowPriority: true
-                        }
-                    ]
-                }
-            ]
-        ])
-
-        vi.useRealTimers()
     })
 
     it('waits for active foreground Vue requests before sending a diagnostics nudge', async () => {
