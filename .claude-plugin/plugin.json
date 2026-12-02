@@ -1,6 +1,6 @@
 {
     "name": "vue-ts-lsp",
-    "version": "0.3.2",
+    "version": "0.4.0",
     "description": "Unified Vue + TypeScript LSP for Claude Code — go-to-definition, hover, references, symbols, call hierarchy, and diagnostics across .vue and .ts files, including <template> expressions",
     "author": { "name": "Tyler Satre", "email": "github@satre.co" },
     "homepage": "https://github.com/tylersatre/vue-ts-lsp",
