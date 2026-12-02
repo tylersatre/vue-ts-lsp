@@ -21,7 +21,7 @@ vi.mock('vscode-jsonrpc/node', () => {
 })
 
 const { createMessageConnection, StreamMessageReader, StreamMessageWriter } = await import('vscode-jsonrpc/node')
-const { createUpstreamConnection, installStdoutGuard } = await import('@src/upstream.js')
+const { createUpstreamConnection, installStdoutGuard, writeCliOutput } = await import('@src/upstream.js')
 
 type WriteCallback = (error?: Error | null) => void
 type StdoutGuard = ReturnType<typeof installStdoutGuard>
@@ -362,6 +362,58 @@ describe('installStdoutGuard', () => {
         process.stdout.write('second guard')
         expect(captured.stdout).toEqual([])
         expect(captured.stderr).toHaveLength(1)
+    })
+})
+
+describe('writeCliOutput', () => {
+    let guard: StdoutGuard | undefined
+
+    afterEach(() => {
+        guard?.dispose()
+        guard = undefined
+        vi.restoreAllMocks()
+    })
+
+    it('writes to stdout before the guard is installed and resolves once the write completes', async () => {
+        const captured = captureStdio()
+
+        await writeCliOutput('0.4.0\n')
+
+        expect(captured.stdout).toEqual(['0.4.0\n'])
+        expect(captured.stderr).toEqual([])
+    })
+
+    it('rejects when the write fails', async () => {
+        const errorListeners = process.stdout.listenerCount('error')
+        vi.spyOn(process.stdout, 'write').mockImplementation(((_chunk: string, callback: WriteCallback) => {
+            callback(new Error('write EPIPE'))
+            return false
+        }) as typeof process.stdout.write)
+
+        await expect(writeCliOutput('text\n')).rejects.toThrow('write EPIPE')
+        // The stream emits 'error' after the failed write's callback; it must not go unhandled.
+        expect(() => process.stdout.emit('error', new Error('write EPIPE'))).not.toThrow()
+        expect(process.stdout.listenerCount('error')).toBe(errorListeners)
+    })
+
+    it('leaves no error listener behind after a successful write', async () => {
+        captureStdio()
+        const errorListeners = process.stdout.listenerCount('error')
+
+        await writeCliOutput('ok\n')
+
+        expect(process.stdout.listenerCount('error')).toBe(errorListeners)
+    })
+
+    it('cannot reach stdout once the guard is installed', async () => {
+        const captured = captureStdio()
+        guard = installStdoutGuard()
+
+        await writeCliOutput('late output\n')
+
+        expect(captured.stdout).toEqual([])
+        expect(captured.stderr).toHaveLength(1)
+        expect(captured.stderr[0]).toContain('late output')
     })
 })
 

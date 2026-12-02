@@ -20,6 +20,18 @@ export function findScriptBlockAtOffset(text: string, offset: number): { content
     return null
 }
 
+/** Every `<script>` block of a .vue file, in document order. */
+export function findScriptBlocks(text: string): Array<{ content: string; contentStart: number }> {
+    const blocks: Array<{ content: string; contentStart: number }> = []
+    const scriptTagPattern = /<script\b[^>]*>([\s\S]*?)<\/script>/gi
+    let match: RegExpExecArray | null
+    while ((match = scriptTagPattern.exec(text)) !== null) {
+        const content = match[1] ?? ''
+        blocks.push({ content, contentStart: match.index + match[0].indexOf('>') + 1 })
+    }
+    return blocks
+}
+
 export function findFirstScriptBlock(text: string): { content: string; contentStart: number } | null {
     const scriptOpen = text.indexOf('<script')
     if (scriptOpen < 0) {

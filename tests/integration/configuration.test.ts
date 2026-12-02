@@ -25,6 +25,7 @@ vi.mock('@src/logger.js', () => ({
 }))
 
 import { createMockConnection, createDeferred, type MockConnection } from './helpers/harness.js'
+import { initGitRepository, isolateGitConfig, writeWorkspaceFile, type GitConfigIsolation } from '../helpers/git-workspace.js'
 
 const { setupProxy } = await import('@src/proxy.js')
 
@@ -275,5 +276,122 @@ describe('workspace/configuration handling', () => {
                 })
             })
         )
+    })
+})
+
+// Claude Code sends its working directory as the root, and that follows `cd`. A root below
+// the project's tsconfig.json made tsserver (projectRootPath) miss it: `paths` aliases in
+// .vue files stopped resolving.
+describe('workspace root below the top of a git work tree', () => {
+    let upstream: MockConnection
+    let vtslsConn: MockConnection
+    let vueLsConn: MockConnection
+    let gitConfig: GitConfigIsolation
+    let top: string
+    let sub: string
+
+    beforeEach(() => {
+        vi.clearAllMocks()
+        upstream = createMockConnection()
+        vtslsConn = createMockConnection()
+        vueLsConn = createMockConnection()
+        gitConfig = isolateGitConfig()
+        top = path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vue-ts-lsp-widen-'))), 'repo')
+        sub = path.join(top, 'ezfeesheet', 'js')
+        writeWorkspaceFile(top, 'tsconfig.json', '{"compilerOptions":{"paths":{"App/*":["./ezfeesheet/js/*"]}}}')
+        writeWorkspaceFile(top, 'ezfeesheet/js/main.ts', '')
+        writeWorkspaceFile(top, 'node_modules/typescript/lib/tsserver.js', '')
+        writeWorkspaceFile(top, '.claude/vue-ts-lsp.json', '{"logLevel":"debug"}')
+        initGitRepository(top)
+    })
+
+    afterEach(() => {
+        vi.unstubAllEnvs()
+        gitConfig.remove()
+        fs.rmSync(path.dirname(top), { recursive: true, force: true })
+    })
+
+    const subParams = () => ({
+        rootUri: pathToFileURL(sub).href,
+        workspaceFolders: [{ uri: pathToFileURL(sub).href, name: 'js' }],
+        capabilities: {}
+    })
+
+    function initializeParamsSentTo(conn: MockConnection): Record<string, unknown> {
+        const call = conn.sendRequest.mock.calls.find(([method]) => method === 'initialize') as [string, Record<string, unknown>] | undefined
+        expect(call).toBeDefined()
+        return call![1]
+    }
+
+    it('starts both children at the top of the work tree', async () => {
+        setupProxy(upstream as unknown as MessageConnection, vtslsConn as unknown as MessageConnection, vueLsConn as unknown as MessageConnection)
+        await upstream.triggerRequest('initialize', subParams())
+
+        const expected = { rootUri: pathToFileURL(top).href, workspaceFolders: [{ uri: pathToFileURL(top).href, name: 'repo' }] }
+        expect(initializeParamsSentTo(vtslsConn)).toMatchObject(expected)
+        expect(initializeParamsSentTo(vueLsConn)).toMatchObject(expected)
+        expect(logger.info).toHaveBeenCalledWith('proxy', expect.stringContaining(`workspace root ${sub} widened to its git work tree ${top}`))
+    })
+
+    it('pins vtsls to the TypeScript nearest the client root in every settings path', async () => {
+        const tsdk = path.join(top, 'node_modules', 'typescript', 'lib')
+        setupProxy(upstream as unknown as MessageConnection, vtslsConn as unknown as MessageConnection, vueLsConn as unknown as MessageConnection)
+        await upstream.triggerRequest('initialize', subParams())
+
+        const init = initializeParamsSentTo(vtslsConn) as { initializationOptions: { settings: { typescript: { tsdk?: string } } } }
+        expect(init.initializationOptions.settings.typescript.tsdk).toBe(tsdk)
+        expect(vtslsConn.sendNotification).toHaveBeenCalledWith(
+            'workspace/didChangeConfiguration',
+            expect.objectContaining({ settings: expect.objectContaining({ typescript: expect.objectContaining({ tsdk }) }) })
+        )
+        const result = (await vtslsConn.triggerRequest('workspace/configuration', { items: [{ section: 'typescript.tsdk' }] })) as unknown[]
+        expect(result).toEqual([tsdk])
+    })
+
+    it('keeps the pinned TypeScript for a recovered vtsls', async () => {
+        const tsdk = path.join(top, 'node_modules', 'typescript', 'lib')
+        const newVtsls = createMockConnection()
+        setupProxy(upstream as unknown as MessageConnection, vtslsConn as unknown as MessageConnection, vueLsConn as unknown as MessageConnection, {
+            spawnVtsls: () => newVtsls as unknown as MessageConnection,
+            delayMs: 0
+        })
+        await upstream.triggerRequest('initialize', subParams())
+
+        vtslsConn.triggerClose()
+        await new Promise<void>((r) => setTimeout(r, 0))
+        await Promise.resolve()
+
+        const init = initializeParamsSentTo(newVtsls) as { rootUri: string; initializationOptions: { settings: { typescript: { tsdk?: string } } } }
+        expect(init.rootUri).toBe(pathToFileURL(top).href)
+        expect(init.initializationOptions.settings.typescript.tsdk).toBe(tsdk)
+    })
+
+    it('reads .claude/vue-ts-lsp.json from the top of the work tree', async () => {
+        setupProxy(upstream as unknown as MessageConnection, vtslsConn as unknown as MessageConnection, vueLsConn as unknown as MessageConnection)
+        await upstream.triggerRequest('initialize', subParams())
+
+        expect(logger.setLogLevel).toHaveBeenCalledWith('debug')
+    })
+
+    it("prefers a .claude/vue-ts-lsp.json in the client's own root", async () => {
+        writeWorkspaceFile(sub, '.claude/vue-ts-lsp.json', '{"logLevel":"warn"}')
+        setupProxy(upstream as unknown as MessageConnection, vtslsConn as unknown as MessageConnection, vueLsConn as unknown as MessageConnection)
+        await upstream.triggerRequest('initialize', subParams())
+
+        expect(logger.setLogLevel).toHaveBeenCalledWith('warn')
+        expect(logger.setLogLevel).not.toHaveBeenCalledWith('debug')
+    })
+
+    it('sends no typescript.tsdk when the root is already the top', async () => {
+        setupProxy(upstream as unknown as MessageConnection, vtslsConn as unknown as MessageConnection, vueLsConn as unknown as MessageConnection)
+        await upstream.triggerRequest('initialize', {
+            rootUri: pathToFileURL(top).href,
+            workspaceFolders: [{ uri: pathToFileURL(top).href, name: 'repo' }],
+            capabilities: {}
+        })
+
+        const init = initializeParamsSentTo(vtslsConn) as { rootUri: string; initializationOptions: { settings: { typescript: Record<string, unknown> } } }
+        expect(init.rootUri).toBe(pathToFileURL(top).href)
+        expect(init.initializationOptions.settings.typescript).not.toHaveProperty('tsdk')
     })
 })

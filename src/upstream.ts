@@ -13,6 +13,37 @@ export interface StdoutGuard {
 
 const guards = new WeakMap<NodeJS.WritableStream, StdoutGuard>()
 
+/** The process's stdout stream. Every use in src/ goes through here, so CI can pin the one reference. */
+function processStdout(): NodeJS.WriteStream {
+    // CI's stdout-safety check allows exactly this line; every other stdout reference in src/ fails it.
+    const stdout = process.stdout
+    return stdout
+}
+
+/**
+ * Writes one-shot CLI output (`--version`, `--help`) for a process that never starts the server.
+ * Resolves once the write has completed, so the caller can set an exit code and let the process
+ * end without truncating it. It writes through `stdout.write`, so once `installStdoutGuard` has
+ * run it can no longer reach stdout: its text is diverted to stderr like any other stray write.
+ */
+export function writeCliOutput(text: string): Promise<void> {
+    const stdout = processStdout()
+    return new Promise((resolve, reject) => {
+        // A failed write (EPIPE when the reader has gone) also emits 'error', which would crash the process unheard.
+        const onError = (error: Error): void => reject(error)
+        stdout.once('error', onError)
+        stdout.write(text, (error?: Error | null) => {
+            if (error) {
+                // Keep the listener: the stream emits 'error' after this callback.
+                reject(error)
+            } else {
+                stdout.off('error', onError)
+                resolve()
+            }
+        })
+    })
+}
+
 /**
  * Makes stdout protocol-only by construction. The client kills the proxy on any byte that is
  * not LSP framing, so `write` on the stdout stream is replaced with a function that diverts to
@@ -26,8 +57,7 @@ const guards = new WeakMap<NodeJS.WritableStream, StdoutGuard>()
  * stray `destroy()`, which still closes the transport.
  */
 export function installStdoutGuard(): StdoutGuard {
-    // CI's stdout-safety check allows exactly this line; every other stdout reference in src/ fails it.
-    const stdout = process.stdout
+    const stdout = processStdout()
     const stderr = process.stderr
     const existing = guards.get(stdout)
     if (existing !== undefined) {

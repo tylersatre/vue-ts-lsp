@@ -4,7 +4,7 @@ import { TextDocumentSyncKind } from 'vscode-languageserver-protocol'
 import type { CrashRecoveryOptions } from './proxy-types.js'
 import { createProxyContext } from './proxy-context.js'
 import { resolveVueTypescriptPluginLocation, buildVtslsInitParams, buildVueLsInitParams, buildVtslsSettings, buildVueLsSettings } from './proxy-utils.js'
-import { applyWorkspaceConfigFromInitParams } from './proxy-workspace.js'
+import { applyWorkspaceConfigFromInitParams, getWorkspaceRootPathFromInitParams, widenInitParamsToGitWorkTree } from './proxy-workspace.js'
 import {
     setupVtslsHandlers,
     setupVueLsHandlers,
@@ -107,21 +107,41 @@ export function setupProxy(
     upstream.onRequest('initialize', async (params: InitializeParams) => {
         initializeStarted = true
         failInitializeIfGoingDown()
+        const clientRootPath = getWorkspaceRootPathFromInitParams(params)
+        const roots = widenInitParamsToGitWorkTree(params)
+        params = roots.params
         ctx.savedInitParams = params
-        applyWorkspaceConfigFromInitParams(ctx, params)
+        ctx.savedWorkspaceTsdk = roots.workspaceTsdk
+        // Loads the workspace config, and with it the log level, from the widened root.
+        applyWorkspaceConfigFromInitParams(ctx, params, clientRootPath)
         logger.info('proxy', 'initialize: starting initialization sequence')
+        for (const { from, to } of roots.widened) {
+            logger.info('proxy', `initialize: workspace root ${from} widened to its git work tree ${to}`)
+        }
+        if (roots.widened.length === 0) {
+            logger.debug(
+                'proxy',
+                `initialize: workspace root ${clientRootPath ?? '(none)'} not widened (already a git top, outside git, or git did not answer)`
+            )
+        }
+        if (roots.workspaceTsdk !== null) {
+            logger.info('proxy', `initialize: vtsls pinned to the TypeScript nearest the client root: ${roots.workspaceTsdk}`)
+        }
         const vueTypescriptPluginLocation = resolveVueTypescriptPluginLocation()
         ctx.savedVueTypescriptPluginLocation = vueTypescriptPluginLocation
 
         // vue_ls starts sending tsserver/request during initialize, so vtsls has to be ready first.
         logger.info('proxy', 'initialize: spawning vtsls')
-        const vtslsInitResult = await ctx.currentVtsls.sendRequest('initialize', buildVtslsInitParams(params, vueTypescriptPluginLocation))
+        const vtslsInitResult = await ctx.currentVtsls.sendRequest(
+            'initialize',
+            buildVtslsInitParams(params, vueTypescriptPluginLocation, ctx.savedWorkspaceTsdk)
+        )
         failInitializeIfGoingDown()
         logger.info('proxy', `initialize: vtsls capabilities: ${JSON.stringify((vtslsInitResult as Record<string, unknown>).capabilities)}`)
 
         safeSendNotification(ctx.currentVtsls, 'initialized', {})
         safeSendNotification(ctx.currentVtsls, 'workspace/didChangeConfiguration', {
-            settings: buildVtslsSettings(vueTypescriptPluginLocation)
+            settings: buildVtslsSettings(vueTypescriptPluginLocation, ctx.savedWorkspaceTsdk)
         })
         setupTsserverRequestHandler(ctx, ctx.currentVueLs)
 

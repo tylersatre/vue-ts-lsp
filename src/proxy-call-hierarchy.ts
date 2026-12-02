@@ -1,10 +1,11 @@
-import type { Range } from 'vscode-languageserver-protocol'
+import type { Position, Range } from 'vscode-languageserver-protocol'
 import type { ProxyContext } from './proxy-context.js'
 import { ChildServerLostError, type CallHierarchyItemLike } from './proxy-types.js'
 import {
     isVueUri,
     isLocation,
     isCallHierarchyItem,
+    isIncomingCallLike,
     basenameFromUri,
     languageIdForUri,
     buildSyntheticItem,
@@ -21,6 +22,8 @@ import { isInternalProbeUri } from './helpers/probes.js'
 import { normalizeDefinitionResult, preferDefinitionResult } from './helpers/definitions.js'
 import { findBestSymbolAtPosition, findSymbolByName, findScriptSymbolByName } from './helpers/symbols.js'
 import { extractVueOutgoingCalls } from './helpers/vue-template.js'
+import { createImportExportPositionTest } from './helpers/imports.js'
+import { normalizeUriIdentity } from './helpers/uri.js'
 import { RequestDeadlineExceededError, type RequestDeadline } from './helpers/request-deadline.js'
 import * as logger from './logger.js'
 
@@ -129,12 +132,38 @@ export async function requestWithPrepareCallHierarchyFallback(
     return initialResult
 }
 
-export async function buildIncomingCallFallback(
-    ctx: ProxyContext,
-    params: unknown,
-    includeSameFileReferences: boolean,
-    deadline: RequestDeadline
-): Promise<unknown[]> {
+function comparePositions(a: Position, b: Position): number {
+    return a.line !== b.line ? a.line - b.line : a.character - b.character
+}
+
+function rangesOverlap(a: Range, b: Range): boolean {
+    return comparePositions(a.start, b.end) <= 0 && comparePositions(b.start, a.end) <= 0
+}
+
+/** The call ranges vtsls already reported, by file. */
+function knownCallRanges(initialResult: unknown): Map<string, Range[]> {
+    const known = new Map<string, Range[]>()
+    if (!Array.isArray(initialResult)) {
+        return known
+    }
+    for (const call of initialResult) {
+        if (!isIncomingCallLike(call)) {
+            continue
+        }
+        const identity = normalizeUriIdentity(call.from.uri)
+        known.set(identity, [...(known.get(identity) ?? []), ...call.fromRanges])
+    }
+    return known
+}
+
+/**
+ * Incoming calls built from references, for the callers tsserver cannot see (functions
+ * declared in .vue files, store methods called from templates). A reference is left out
+ * when it is not a call — it sits in an import or re-export declaration — or when vtsls
+ * already reported a call at that range (`initialResult`): vtsls names the caller itself,
+ * where this fallback can only name the enclosing document symbol or the file.
+ */
+export async function buildIncomingCallFallback(ctx: ProxyContext, params: unknown, initialResult: unknown, deadline: RequestDeadline): Promise<unknown[]> {
     if (params === null || typeof params !== 'object' || !('item' in params) || !isCallHierarchyItem((params as { item: unknown }).item)) {
         return []
     }
@@ -151,9 +180,27 @@ export async function buildIncomingCallFallback(
         item.uri,
         deadline
     )
-    const locations = (Array.isArray(references) ? references.filter(isLocation).filter((location) => !isInternalProbeUri(location.uri)) : []).filter(
-        (location) => includeSameFileReferences || location.uri !== item.uri
-    )
+    // With no callers from vtsls, same-file references are the only way to find callers of a
+    // function declared in a .vue file.
+    const includeSameFileReferences = summarizeResultCount(initialResult) === 0
+    const known = knownCallRanges(initialResult)
+    // Parsed once per file: a much-used helper can have thousands of references.
+    const importExportTests = new Map<string, ((position: Position) => boolean) | null>()
+    const importExportTest = (uri: string): ((position: Position) => boolean) | null => {
+        const identity = normalizeUriIdentity(uri)
+        if (!importExportTests.has(identity)) {
+            const text = getDocumentText(ctx, uri)
+            importExportTests.set(identity, text === null ? null : createImportExportPositionTest(text, isVueUri(uri) ? 'vue' : 'file'))
+        }
+        return importExportTests.get(identity) ?? null
+    }
+    const locations = (Array.isArray(references) ? references.filter(isLocation).filter((location) => !isInternalProbeUri(location.uri)) : [])
+        .filter((location) => includeSameFileReferences || location.uri !== item.uri)
+        .filter((location) => !(known.get(normalizeUriIdentity(location.uri)) ?? []).some((range) => rangesOverlap(range, location.range)))
+        .filter((location) => {
+            const isImportOrExport = importExportTest(location.uri)
+            return isImportOrExport === null || !isImportOrExport(location.range.start)
+        })
     const grouped = new Map<string, { from: CallHierarchyItemLike; fromRanges: Range[] }>()
     // One documentSymbol request per file, however many references it holds. A file
     // whose symbols could not be fetched is not asked again: its references keep the
@@ -247,7 +294,7 @@ export async function requestWithCallHierarchyFallback(
     }
 
     if (method === 'callHierarchy/incomingCalls') {
-        const fallback = await buildIncomingCallFallback(ctx, params, summarizeResultCount(initialResult) === 0, deadline)
+        const fallback = await buildIncomingCallFallback(ctx, params, initialResult, deadline)
         return fallback.length > 0 ? mergeIncomingCallResults(initialResult, fallback) : initialResult
     }
 

@@ -32,6 +32,8 @@ export interface ProxyContext {
     // Initialization
     savedInitParams: InitializeParams | null
     savedVueTypescriptPluginLocation: string | null
+    /** `typescript.tsdk` for vtsls when the workspace root was widened (see helpers/workspace-root.ts). */
+    savedWorkspaceTsdk: string | null
     workspaceConfig: WorkspaceConfig
     initializeCompletedAt: number
     loggedVueTsWarmup: boolean
@@ -106,6 +108,7 @@ export function createProxyContext(
 
         savedInitParams: null,
         savedVueTypescriptPluginLocation: null,
+        savedWorkspaceTsdk: null,
         workspaceConfig: { ignoreDirectories: [], logLevel: null },
         initializeCompletedAt: 0,
         loggedVueTsWarmup: false,

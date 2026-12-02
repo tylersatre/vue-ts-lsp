@@ -1,5 +1,20 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { hasExplicitLogLevelArg, installUnhandledRejectionGuard, parseArgs } from '@src/index.js'
+import {
+    hasExplicitLogLevelArg,
+    installUnhandledRejectionGuard,
+    main,
+    parseArgs,
+    parseCliCommand,
+    readPackageVersion,
+    runCliCommand,
+    usageText
+} from '@src/index.js'
+
+const packageVersion = (JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string }).version
 
 describe('parseArgs', () => {
     it('defaults to logLevel:error', () => {
@@ -89,5 +104,149 @@ describe('installUnhandledRejectionGuard', () => {
         expect(() => handler!(new Error('write EPIPE'))).not.toThrow()
         expect(stderrSpy).toHaveBeenCalledWith(expect.stringContaining('write EPIPE'))
         expect(exitSpy).not.toHaveBeenCalled()
+    })
+})
+
+describe('parseCliCommand', () => {
+    it('serves when there are no arguments', () => {
+        expect(parseCliCommand([])).toBe('serve')
+    })
+
+    it.each([['--version'], ['-v']])('returns version for %s', (flag) => {
+        expect(parseCliCommand([flag])).toBe('version')
+    })
+
+    it.each([['--help'], ['-h']])('returns help for %s', (flag) => {
+        expect(parseCliCommand([flag])).toBe('help')
+    })
+
+    it('finds the flag among log-level arguments', () => {
+        expect(parseCliCommand(['--log-level=debug', '--version'])).toBe('version')
+        expect(parseCliCommand(['--log-level', 'info', '-h'])).toBe('help')
+    })
+
+    it('lets the first of --version and --help win', () => {
+        expect(parseCliCommand(['--help', '--version'])).toBe('help')
+        expect(parseCliCommand(['-v', '-h'])).toBe('version')
+    })
+
+    it('keeps serving for --stdio and unknown flags', () => {
+        expect(parseCliCommand(['--stdio'])).toBe('serve')
+        expect(parseCliCommand(['--some-future-flag', '--log-level=warn'])).toBe('serve')
+        expect(parseCliCommand(['--versions', '--helpful', '-vh'])).toBe('serve')
+    })
+
+    it('does not treat arguments after -- as options', () => {
+        expect(parseCliCommand(['--', '--version'])).toBe('serve')
+    })
+})
+
+describe('readPackageVersion', () => {
+    it("reads the package's own version", () => {
+        expect(readPackageVersion()).toBe(packageVersion)
+    })
+
+    it('throws when the manifest has no version', () => {
+        const dir = mkdtempSync(join(tmpdir(), 'vue-ts-lsp-manifest-'))
+        try {
+            const manifest = join(dir, 'package.json')
+            writeFileSync(manifest, '{"name":"x"}')
+            expect(() => readPackageVersion(pathToFileURL(manifest))).toThrow(/version/)
+        } finally {
+            rmSync(dir, { recursive: true, force: true })
+        }
+    })
+})
+
+describe('usageText', () => {
+    it('describes the program and every option', () => {
+        const text = usageText()
+        expect(text).toMatch(/^Usage: vue-ts-lsp/)
+        expect(text).toContain('Claude Code')
+        expect(text).toContain('stdio')
+        for (const option of ['--log-level <level>', '--log-level=<level>', 'error', 'warn', 'info', 'debug', '-v, --version', '-h, --help']) {
+            expect(text).toContain(option)
+        }
+        expect(text.endsWith('\n')).toBe(true)
+    })
+})
+
+describe('runCliCommand', () => {
+    afterEach(() => {
+        vi.restoreAllMocks()
+    })
+
+    it('writes the bare version and a newline, and exits 0', async () => {
+        const write = vi.fn(async (_text: string) => {})
+        await expect(runCliCommand('version', { write })).resolves.toBe(0)
+        expect(write).toHaveBeenCalledExactlyOnceWith(`${packageVersion}\n`)
+    })
+
+    it('writes the usage text and exits 0', async () => {
+        const write = vi.fn(async (_text: string) => {})
+        await expect(runCliCommand('help', { write })).resolves.toBe(0)
+        expect(write).toHaveBeenCalledExactlyOnceWith(usageText())
+    })
+
+    it('reports a version that cannot be read on stderr and exits 1', async () => {
+        const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+        const write = vi.fn(async (_text: string) => {})
+        const readVersion = (): string => {
+            throw new Error('ENOENT: package.json')
+        }
+
+        await expect(runCliCommand('version', { write, readVersion })).resolves.toBe(1)
+
+        expect(write).not.toHaveBeenCalled()
+        expect(stderrSpy).toHaveBeenCalledWith(expect.stringContaining('ENOENT: package.json'))
+    })
+
+    it('exits 1 when the output cannot be written', async () => {
+        const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+        const write = vi.fn(async (_text: string) => {
+            throw new Error('write EPIPE')
+        })
+
+        await expect(runCliCommand('help', { write })).resolves.toBe(1)
+
+        expect(stderrSpy).toHaveBeenCalledWith(expect.stringContaining('write EPIPE'))
+    })
+})
+
+describe('main', () => {
+    afterEach(() => {
+        process.exitCode = undefined
+    })
+
+    it.each([
+        [['--version'], 'version'],
+        [['-v'], 'version'],
+        [['--help'], 'help'],
+        [['--stdio', '-h'], 'help']
+    ] as const)('%j prints without starting the server', async (argv, command) => {
+        const startServer = vi.fn()
+        const run = vi.fn().mockResolvedValue(0)
+
+        await main([...argv], { startServer, runCliCommand: run })
+
+        expect(startServer).not.toHaveBeenCalled()
+        expect(run).toHaveBeenCalledWith(command)
+        expect(process.exitCode).toBe(0)
+    })
+
+    it('sets the exit code the command returns', async () => {
+        await main(['--version'], { startServer: vi.fn(), runCliCommand: vi.fn().mockResolvedValue(1) })
+
+        expect(process.exitCode).toBe(1)
+    })
+
+    it.each([[[]], [['--stdio']], [['--log-level', 'debug']], [['--', '--version']]])('%j starts the server', async (argv) => {
+        const startServer = vi.fn()
+        const run = vi.fn()
+
+        await main([...argv], { startServer, runCliCommand: run })
+
+        expect(startServer).toHaveBeenCalledWith(argv)
+        expect(run).not.toHaveBeenCalled()
     })
 })
