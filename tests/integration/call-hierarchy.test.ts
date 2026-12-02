@@ -703,4 +703,179 @@ const { buildSummary } = useSummaryBuilder()
             fs.rmSync(tempWorkspace, { recursive: true, force: true })
         }
     })
+
+    describe('a target the fallback opens on vtsls for the request', () => {
+        const requestUri = 'file:///workspace/components/ScenarioOverview.vue'
+        const requestParams = { textDocument: { uri: requestUri }, position: { line: 2, character: 8 } }
+        const symbolRange = { start: { line: 1, character: 2 }, end: { line: 3, character: 3 } }
+        const selectionRange = { start: { line: 1, character: 11 }, end: { line: 1, character: 30 } }
+        const targetText = 'export function useSummaryBuilder() {\n  function buildSummary() {\n    return 1\n  }\n\n  return {\n    buildSummary,\n  }\n}\n'
+        const clientText = `${targetText}// edited by the client\n`
+        let tempWorkspace: string
+        let targetUri: string
+        /** Answers for the target's prepareCallHierarchy, in the order the requests arrive. */
+        let targetAnswers: Array<ReturnType<typeof createDeferred<unknown>>>
+
+        const item = (): unknown => ({ uri: targetUri, name: 'buildSummary', kind: 12, range: symbolRange, selectionRange, data: { id: 7 } })
+
+        /** Open, change and close notifications vtsls received for the target, in order. */
+        function targetLifecycle(): Array<[string, number | undefined]> {
+            return vtslsConn.sendNotification.mock.calls
+                .filter(
+                    ([method, params]) => method.startsWith('textDocument/did') && (params as { textDocument: { uri: string } }).textDocument.uri === targetUri
+                )
+                .map(([method, params]) => [method as string, (params as { textDocument: { version?: number } }).textDocument.version])
+        }
+
+        /** What tsserver holds open after those notifications: a second open of an open document is a protocol error. */
+        function vtslsHoldsTargetOpen(): boolean {
+            let open = false
+            for (const [method] of targetLifecycle()) {
+                if (method === 'textDocument/didOpen') {
+                    expect(open).toBe(false)
+                    open = true
+                } else if (method === 'textDocument/didClose') {
+                    expect(open).toBe(true)
+                    open = false
+                }
+            }
+            return open
+        }
+
+        function openTargetFromClient(version = 3): void {
+            upstream.triggerNotification('textDocument/didOpen', { textDocument: { uri: targetUri, languageId: 'typescript', version, text: clientText } })
+        }
+
+        beforeEach(() => {
+            tempWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-ts-lsp-prepare-race-'))
+            const targetPath = path.join(tempWorkspace, 'useSummaryBuilder.ts')
+            fs.writeFileSync(targetPath, targetText)
+            targetUri = pathToFileURL(targetPath).href
+            targetAnswers = []
+            upstream.triggerNotification('textDocument/didOpen', {
+                textDocument: {
+                    uri: requestUri,
+                    languageId: 'vue',
+                    version: 1,
+                    text: `<script setup lang="ts">\nimport { useSummaryBuilder } from '../utils/useSummaryBuilder'\nconst { buildSummary } = useSummaryBuilder()\n</script>\n`
+                }
+            })
+            vtslsConn.sendRequest.mockImplementation(async (method: string, params?: { textDocument?: { uri?: string } }) => {
+                if (method === 'textDocument/prepareCallHierarchy') {
+                    if (params?.textDocument?.uri === requestUri) return []
+                    const answer = createDeferred<unknown>()
+                    targetAnswers.push(answer)
+                    return answer.promise
+                }
+                if (method === 'textDocument/definition')
+                    return [{ uri: targetUri, range: { start: { line: 5, character: 4 }, end: { line: 5, character: 23 } } }]
+                if (method === 'textDocument/documentSymbol') return [{ name: 'buildSummary', kind: 12, range: symbolRange, selectionRange }]
+                return { capabilities: {} }
+            })
+            vtslsConn.sendNotification.mockClear()
+        })
+
+        afterEach(() => {
+            fs.rmSync(tempWorkspace, { recursive: true, force: true })
+        })
+
+        async function untilTargetRequested(count = 1): Promise<void> {
+            for (let attempt = 0; attempt < 50 && targetAnswers.length < count; attempt += 1) {
+                await new Promise((resolve) => setTimeout(resolve, 0))
+            }
+            expect(targetAnswers).toHaveLength(count)
+        }
+
+        it('opens and closes the target around the request when the client does not have it open', async () => {
+            const pending = upstream.triggerRequest('textDocument/prepareCallHierarchy', requestParams)
+            await untilTargetRequested()
+            targetAnswers[0]!.resolve([item()])
+
+            await expect(pending).resolves.toEqual([item()])
+            expect(targetLifecycle()).toEqual([
+                ['textDocument/didOpen', 1],
+                ['textDocument/didClose', undefined]
+            ])
+            expect(vtslsHoldsTargetOpen()).toBe(false)
+        })
+
+        it('leaves the target open with the client text when the client opens it while the request is in flight', async () => {
+            const pending = upstream.triggerRequest('textDocument/prepareCallHierarchy', requestParams)
+            await untilTargetRequested()
+
+            openTargetFromClient()
+            targetAnswers[0]!.resolve([item()])
+            await expect(pending).resolves.toEqual([item()])
+
+            expect(vtslsHoldsTargetOpen()).toBe(true)
+            // The client's open reaches vtsls as an open, after the temporary one is closed.
+            expect(targetLifecycle()).toEqual([
+                ['textDocument/didOpen', 1],
+                ['textDocument/didClose', undefined],
+                ['textDocument/didOpen', 3]
+            ])
+            expect(vtslsConn.sendNotification).toHaveBeenCalledWith('textDocument/didOpen', {
+                textDocument: { uri: targetUri, languageId: 'typescript', version: 3, text: clientText }
+            })
+
+            // Later edits go to an open document, and the client's own close still closes it.
+            upstream.triggerNotification('textDocument/didChange', { textDocument: { uri: targetUri, version: 4 }, contentChanges: [{ text: targetText }] })
+            upstream.triggerNotification('textDocument/didClose', { textDocument: { uri: targetUri } })
+            expect(
+                targetLifecycle()
+                    .slice(3)
+                    .map(([method]) => method)
+            ).toEqual(['textDocument/didChange', 'textDocument/didClose'])
+            expect(vtslsHoldsTargetOpen()).toBe(false)
+        })
+
+        it('does not close the target again when the client opens and closes it while the request is in flight', async () => {
+            const pending = upstream.triggerRequest('textDocument/prepareCallHierarchy', requestParams)
+            await untilTargetRequested()
+
+            openTargetFromClient()
+            upstream.triggerNotification('textDocument/didClose', { textDocument: { uri: targetUri } })
+            targetAnswers[0]!.resolve([item()])
+            await expect(pending).resolves.toEqual([item()])
+
+            expect(targetLifecycle().map(([method]) => method)).toEqual([
+                'textDocument/didOpen',
+                'textDocument/didClose',
+                'textDocument/didOpen',
+                'textDocument/didClose'
+            ])
+            expect(vtslsHoldsTargetOpen()).toBe(false)
+        })
+
+        it('neither opens nor closes the target when the client already has it open', async () => {
+            openTargetFromClient()
+            vtslsConn.sendNotification.mockClear()
+
+            const pending = upstream.triggerRequest('textDocument/prepareCallHierarchy', requestParams)
+            await untilTargetRequested()
+            targetAnswers[0]!.resolve([item()])
+            await expect(pending).resolves.toEqual([item()])
+
+            expect(targetLifecycle()).toEqual([])
+        })
+
+        it('keeps the target open until the last of two overlapping requests that opened it is done', async () => {
+            const first = upstream.triggerRequest('textDocument/prepareCallHierarchy', requestParams)
+            await untilTargetRequested(1)
+            const second = upstream.triggerRequest('textDocument/prepareCallHierarchy', requestParams)
+            await untilTargetRequested(2)
+
+            targetAnswers[0]!.resolve([item()])
+            await expect(first).resolves.toEqual([item()])
+            // The second request is still asking about the target.
+            expect(vtslsHoldsTargetOpen()).toBe(true)
+
+            targetAnswers[1]!.resolve([item()])
+            await expect(second).resolves.toEqual([item()])
+            expect(targetLifecycle()).toEqual([
+                ['textDocument/didOpen', 1],
+                ['textDocument/didClose', undefined]
+            ])
+        })
+    })
 })

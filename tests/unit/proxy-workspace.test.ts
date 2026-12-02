@@ -15,9 +15,9 @@ vi.mock('@src/logger.js', () => ({
 
 import { createProxyContext, type ProxyContext } from '@src/proxy-context.js'
 const {
-    listWorkspaceSourceFiles,
+    WorkspaceScanSlice,
+    listWorkspaceSourceFilesSliced,
     getDocumentText,
-    collectWorkspaceImporterUris,
     invalidateWorkspaceCachesForUri,
     applyWorkspaceConfigFromInitParams,
     applyPathPattern,
@@ -75,6 +75,10 @@ describe('workspace scan caching', () => {
         return context
     }
 
+    function listWorkspaceSourceFiles(context: ProxyContext, rootPath: string): Promise<string[]> {
+        return listWorkspaceSourceFilesSliced(context, rootPath, new WorkspaceScanSlice())
+    }
+
     beforeEach(() => {
         workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-ts-lsp-workspace-cache-'))
         fs.writeFileSync(path.join(workDir, 'target.ts'), 'export const target = 1;\n')
@@ -88,29 +92,30 @@ describe('workspace scan caching', () => {
         vi.restoreAllMocks()
     })
 
-    describe('listWorkspaceSourceFiles', () => {
-        it('lists source files in the workspace', () => {
-            const files = listWorkspaceSourceFiles(ctx, workDir)
+    describe('listWorkspaceSourceFilesSliced', () => {
+        it('lists source files in the workspace', async () => {
+            const files = await listWorkspaceSourceFiles(ctx, workDir)
             expect(files.map((f) => path.basename(f)).sort()).toEqual(['importer.ts', 'target.ts'])
         })
 
-        it('caches the directory walk across repeated calls', () => {
+        it('caches the directory walk across repeated calls', async () => {
             const readdirSpy = vi.spyOn(fs, 'readdirSync')
-            const first = listWorkspaceSourceFiles(ctx, workDir)
+            const first = await listWorkspaceSourceFiles(ctx, workDir)
             const callsAfterFirst = readdirSpy.mock.calls.length
-            const second = listWorkspaceSourceFiles(ctx, workDir)
+            const second = await listWorkspaceSourceFiles(ctx, workDir)
             expect(second).toEqual(first)
             expect(readdirSpy.mock.calls.length).toBe(callsAfterFirst)
         })
 
-        it('re-walks after the cache TTL expires', () => {
-            vi.useFakeTimers({ now: Date.now() })
-            listWorkspaceSourceFiles(ctx, workDir)
+        it('re-walks after the cache TTL expires', async () => {
+            // Fakes the clock only, so the walk's checkpoints keep yielding to the real event loop.
+            vi.useFakeTimers({ toFake: ['Date'], now: Date.now() })
+            await listWorkspaceSourceFiles(ctx, workDir)
             fs.writeFileSync(path.join(workDir, 'late.ts'), 'export const late = 1;\n')
 
-            vi.advanceTimersByTime(60_000)
+            vi.setSystemTime(Date.now() + 60_000)
 
-            const files = listWorkspaceSourceFiles(ctx, workDir)
+            const files = await listWorkspaceSourceFiles(ctx, workDir)
             expect(files.map((f) => path.basename(f))).toContain('late.ts')
         })
     })
@@ -140,45 +145,11 @@ describe('workspace scan caching', () => {
 
             expect(getDocumentText(ctx, uri)).toBe('export const target = 2;\n')
         })
-    })
 
-    describe('collectWorkspaceImporterUris', () => {
-        it('finds importers of the edited module', () => {
-            const targetUri = pathToFileURL(path.join(workDir, 'target.ts')).href
-            const importerUri = pathToFileURL(path.join(workDir, 'importer.ts')).href
-            expect(collectWorkspaceImporterUris(ctx, targetUri)).toEqual([importerUri])
-        })
-
-        it('reuses one scan for repeated calls within a nudge cycle', () => {
-            const targetUri = pathToFileURL(path.join(workDir, 'target.ts')).href
-            const first = collectWorkspaceImporterUris(ctx, targetUri)
-            const readdirSpy = vi.spyOn(fs, 'readdirSync')
-            const readSpy = vi.spyOn(fs, 'readFileSync')
-
-            expect(collectWorkspaceImporterUris(ctx, targetUri)).toEqual(first)
-
-            expect(readdirSpy).not.toHaveBeenCalled()
-            expect(readSpy).not.toHaveBeenCalled()
-        })
-
-        it('re-scans after a document edit invalidates the import graph', () => {
-            const targetUri = pathToFileURL(path.join(workDir, 'target.ts')).href
-            const importerUri = pathToFileURL(path.join(workDir, 'importer.ts')).href
-            expect(collectWorkspaceImporterUris(ctx, targetUri)).toEqual([importerUri])
-
-            fs.writeFileSync(path.join(workDir, 'importer.ts'), 'export const use = 1;\n')
-            invalidateWorkspaceCachesForUri(ctx, importerUri)
-
-            expect(collectWorkspaceImporterUris(ctx, targetUri)).toEqual([])
-        })
-
-        it('rebuilds against an unsaved edit opened through an equivalent local file URI', () => {
+        it('reads an unsaved edit made through an equivalent local file URI', () => {
             setupDocumentLifecycleHandlers(ctx)
-            const targetUri = pathToFileURL(path.join(workDir, 'target.ts')).href
             const importerUri = pathToFileURL(path.join(workDir, 'importer.ts')).href
             const aliasUri = importerUri.replace('file:///', 'file://localhost/')
-
-            expect(collectWorkspaceImporterUris(ctx, targetUri)).toEqual([importerUri])
             expect(getDocumentText(ctx, importerUri)).toContain("from './target'")
 
             upstream.triggerNotification('textDocument/didChange', {
@@ -187,31 +158,27 @@ describe('workspace scan caching', () => {
             })
 
             expect(getDocumentText(ctx, importerUri)).toBe('export const use = 1;\n')
-            expect(collectWorkspaceImporterUris(ctx, targetUri)).toEqual([])
         })
     })
 
     describe('document lifecycle invalidation wiring', () => {
-        it('didChange invalidates the importer cache and the changed document text', () => {
+        it('didChange invalidates the changed document text', () => {
             setupDocumentLifecycleHandlers(ctx)
             const uri = pathToFileURL(path.join(workDir, 'importer.ts')).href
-            const targetUri = pathToFileURL(path.join(workDir, 'target.ts')).href
-            collectWorkspaceImporterUris(ctx, targetUri)
             getDocumentText(ctx, uri)
-            expect(ctx.workspaceScanCache.importerUris.size).toBeGreaterThan(0)
+            expect(ctx.workspaceScanCache.fileTexts.has(uri)).toBe(true)
 
             upstream.triggerNotification('textDocument/didChange', {
                 textDocument: { uri, version: 2 },
                 contentChanges: [{ text: 'export const use = 1;\n' }]
             })
 
-            expect(ctx.workspaceScanCache.importerUris.size).toBe(0)
             expect(ctx.workspaceScanCache.fileTexts.has(uri)).toBe(false)
         })
 
-        it('didOpen invalidates the workspace file list', () => {
+        it('didOpen invalidates the workspace file list', async () => {
             setupDocumentLifecycleHandlers(ctx)
-            listWorkspaceSourceFiles(ctx, workDir)
+            await listWorkspaceSourceFiles(ctx, workDir)
             expect(ctx.workspaceScanCache.fileLists.size).toBeGreaterThan(0)
 
             const newFilePath = path.join(workDir, 'brand-new.ts')
@@ -220,15 +187,15 @@ describe('workspace scan caching', () => {
                 textDocument: { uri: pathToFileURL(newFilePath).href, languageId: 'typescript', version: 1, text: 'export const brandNew = 1;\n' }
             })
 
-            expect(listWorkspaceSourceFiles(ctx, workDir).map((f) => path.basename(f))).toContain('brand-new.ts')
+            expect((await listWorkspaceSourceFiles(ctx, workDir)).map((f) => path.basename(f))).toContain('brand-new.ts')
         })
 
-        it('didChange makes a file created on disk without a didOpen visible to scans', () => {
+        it('didChange makes a file created on disk without a didOpen visible to scans', async () => {
             // Agents write new files with no didOpen; the next edit event must not
             // leave scans running against a stale directory listing for the TTL.
             setupDocumentLifecycleHandlers(ctx)
             const editedUri = pathToFileURL(path.join(workDir, 'importer.ts')).href
-            listWorkspaceSourceFiles(ctx, workDir)
+            await listWorkspaceSourceFiles(ctx, workDir)
 
             fs.writeFileSync(path.join(workDir, 'agent-created.ts'), 'export const created = 1;\n')
             upstream.triggerNotification('textDocument/didChange', {
@@ -236,7 +203,7 @@ describe('workspace scan caching', () => {
                 contentChanges: [{ text: "import { target } from './target';\nexport const use = target;\n" }]
             })
 
-            expect(listWorkspaceSourceFiles(ctx, workDir).map((f) => path.basename(f))).toContain('agent-created.ts')
+            expect((await listWorkspaceSourceFiles(ctx, workDir)).map((f) => path.basename(f))).toContain('agent-created.ts')
         })
 
         it('bounds the disk-text cache and drops expired entries on invalidation', () => {
@@ -280,8 +247,8 @@ describe('workspace scan caching', () => {
     })
 
     describe('workspace config reload', () => {
-        it('clears scan caches and the path-alias cache', () => {
-            listWorkspaceSourceFiles(ctx, workDir)
+        it('clears scan caches and the path-alias cache', async () => {
+            await listWorkspaceSourceFiles(ctx, workDir)
             ctx.pathAliasConfigCache.set(workDir, [])
             expect(ctx.workspaceScanCache.fileLists.size).toBeGreaterThan(0)
 
@@ -449,7 +416,7 @@ describe('path alias resolution', () => {
     })
 
     describe('resolveWorkspaceModuleSpecifier', () => {
-        it('finds importers through inherited aliases with JavaScript import extensions', () => {
+        it('resolves inherited aliases with JavaScript import extensions', () => {
             fs.mkdirSync(path.join(workDir, 'config'))
             fs.mkdirSync(path.join(workDir, 'src'))
             const targetPath = path.join(workDir, 'src', 'helper.ts')
@@ -458,7 +425,7 @@ describe('path alias resolution', () => {
             fs.writeFileSync(importerPath, "import { helper } from '@/helper.js'")
             fs.writeFileSync(path.join(workDir, 'config', 'base.json'), JSON.stringify({ compilerOptions: { paths: { '@/*': ['../src/*'] } } }))
             fs.writeFileSync(path.join(workDir, 'tsconfig.json'), JSON.stringify({ extends: './config/base.json' }))
-            expect(collectWorkspaceImporterUris(ctx, pathToFileURL(targetPath).href)).toEqual([pathToFileURL(importerPath).href])
+            expect(resolveWorkspaceModuleSpecifier(ctx, pathToFileURL(importerPath).href, '@/helper.js')).toBe(targetPath)
         })
 
         it('resolves relative imports against the requesting file', () => {

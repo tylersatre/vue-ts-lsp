@@ -1,7 +1,11 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import ts from 'typescript'
 import { describe, it, expect, afterEach } from 'vitest'
 import type { MessageConnection } from 'vscode-jsonrpc/node'
 import {
     buildVtslsSettings,
+    resolveProxyTsdk,
     quickInfoToHover,
     mergeIncomingCallResults,
     flattenTsserverText,
@@ -43,6 +47,40 @@ describe('buildVtslsSettings tsserver logging', () => {
     it('falls back to off for invalid values', () => {
         process.env['VUE_TS_LSP_TSSERVER_LOG'] = 'shouty'
         expect(tsserverLogSetting(buildVtslsSettings('/plugin'))).toBe('off')
+    })
+})
+
+describe('buildVtslsSettings TypeScript fallback', () => {
+    function globalTsdk(): string {
+        const settings = buildVtslsSettings('/plugin') as { vtsls: { typescript?: { globalTsdk?: string } } }
+        const tsdk = settings.vtsls.typescript?.globalTsdk
+        if (tsdk === undefined) throw new Error('vtsls.typescript.globalTsdk is not set')
+        return tsdk
+    }
+
+    it("points vtsls's fallback TypeScript at the proxy's own tsserver", () => {
+        // vtsls joins this directory with 'tsserver.js' and reads the version from the
+        // package.json one level up; it cannot run a path that fails either check.
+        const tsdk = globalTsdk()
+        expect(path.isAbsolute(tsdk)).toBe(true)
+        expect(fs.existsSync(path.join(tsdk, 'tsserver.js'))).toBe(true)
+        const pkg = JSON.parse(fs.readFileSync(path.join(tsdk, '..', 'package.json'), 'utf8')) as { name: string; version: string }
+        expect(pkg.name).toBe('typescript')
+        expect(pkg.version).toBe(ts.version)
+    })
+})
+
+describe('resolveProxyTsdk', () => {
+    it('returns null when the resolved directory has no tsserver.js', () => {
+        expect(resolveProxyTsdk(() => path.join(import.meta.dirname, 'typescript.js'))).toBeNull()
+    })
+
+    it('returns null when typescript cannot be resolved', () => {
+        expect(
+            resolveProxyTsdk(() => {
+                throw new Error("Cannot find module 'typescript'")
+            })
+        ).toBeNull()
     })
 })
 

@@ -4,7 +4,14 @@ import type { Position, Range } from 'vscode-languageserver-protocol'
 import type { ProxyContext } from './proxy-context.js'
 import { VUE_DEFINITION_TIMEOUT_MS, VUE_DEFINITION_RETRY_DELAY_MS, VUE_PROJECT_WARMUP_DELAY_MS } from './proxy-types.js'
 import { isVueUri, isScriptLikeUri, uriToFilePath } from './proxy-utils.js'
-import { safeSendNotification, sendDownstreamRequest, executeTsserverCommand, maybeRecoverVtslsAfterTimeout, tryRequest } from './proxy-communication.js'
+import {
+    safeSendNotification,
+    sendDownstreamRequest,
+    executeTsserverCommand,
+    maybeRecoverVtslsAfterTimeout,
+    tryRequest,
+    type TryRequestResult
+} from './proxy-communication.js'
 import { getDocumentText, resolveWorkspaceModuleSpecifier } from './proxy-workspace.js'
 import { classifyDefinitionResult, normalizeDefinitionResult, preferDefinitionResult } from './helpers/definitions.js'
 import { findVueImportAtPosition, normalizeVueImportPosition, findImportAtPosition, normalizeImportPosition, findImportByLocalName } from './helpers/imports.js'
@@ -13,6 +20,7 @@ import { extractRequestPosition } from './helpers/identifiers.js'
 import { findStoreToRefsBindingAtPosition, findPiniaStoreReturnedSymbol } from './helpers/pinia.js'
 import { findVueTemplateComponentAtPosition, normalizeVueTemplateExpressionPosition } from './helpers/vue-template.js'
 import { rewriteExternalDefinitionResult } from './definition-mirrors.js'
+import { RequestDeadlineExceededError, type RequestDeadline } from './helpers/request-deadline.js'
 import * as logger from './logger.js'
 
 export function offsetToPositionForRange(text: string, offset: number): Position {
@@ -162,13 +170,20 @@ export function tryDefinitionRequest(
     ctx: ProxyContext,
     target: 'vtsls' | 'vue_ls',
     params: unknown,
+    deadline: RequestDeadline,
     timeoutMs = Math.min(ctx.requestTimeoutMs, VUE_DEFINITION_TIMEOUT_MS)
-): Promise<{ result: unknown; timedOut: boolean }> {
-    return tryRequest(ctx, target, 'textDocument/definition', params, timeoutMs)
+): Promise<TryRequestResult> {
+    return tryRequest(ctx, target, 'textDocument/definition', params, timeoutMs, deadline)
 }
 
-export async function requestVueLsDefinitionFallback(ctx: ProxyContext, requestUri: string, params: unknown, reason: string): Promise<unknown | null> {
-    const attempt = await tryDefinitionRequest(ctx, 'vue_ls', params)
+export async function requestVueLsDefinitionFallback(
+    ctx: ProxyContext,
+    requestUri: string,
+    params: unknown,
+    reason: string,
+    deadline: RequestDeadline
+): Promise<unknown | null> {
+    const attempt = await tryDefinitionRequest(ctx, 'vue_ls', params, deadline)
     if (attempt.timedOut) {
         logger.warn('proxy', `textDocument/definition vue_ls timeout uri=${requestUri} reason=${reason}`)
         return null
@@ -190,7 +205,7 @@ export async function requestVueLsDefinitionFallback(ctx: ProxyContext, requestU
     return classification.count === 0 ? null : finalizeDefinitionResult(ctx, requestUri, result)
 }
 
-export async function requestImportDefinitionProbe(ctx: ProxyContext, requestUri: string, params: unknown): Promise<unknown | null> {
+export async function requestImportDefinitionProbe(ctx: ProxyContext, requestUri: string, params: unknown, deadline: RequestDeadline): Promise<unknown | null> {
     const requestPosition = extractRequestPosition(params)
     if (requestPosition === null) {
         return null
@@ -208,13 +223,17 @@ export async function requestImportDefinitionProbe(ctx: ProxyContext, requestUri
         return null
     }
 
+    // Checked before the probe document is opened: nothing is sent for it after the deadline.
+    deadline.throwIfExpired()
     const probe = createDefinitionProbe(requestUri, importTarget)
     logger.debug(
         'proxy',
         `textDocument/definition probe open uri=${requestUri} probe=${probe.uri} module=${importTarget.moduleSpecifier} import=${importTarget.localName}`
     )
 
-    safeSendNotification(ctx.currentVtsls, 'textDocument/didOpen', {
+    // Closed on the vtsls it was opened on: a replacement started meanwhile never had it.
+    const probeConn = ctx.currentVtsls
+    safeSendNotification(probeConn, 'textDocument/didOpen', {
         textDocument: {
             uri: probe.uri,
             languageId: 'typescript',
@@ -225,26 +244,42 @@ export async function requestImportDefinitionProbe(ctx: ProxyContext, requestUri
 
     try {
         const probeResult = normalizeDefinitionResult(
-            await sendDownstreamRequest(ctx, 'vtsls', 'textDocument/definition', {
-                textDocument: { uri: probe.uri },
-                position: probe.position
-            })
+            await sendDownstreamRequest(
+                ctx,
+                'vtsls',
+                'textDocument/definition',
+                {
+                    textDocument: { uri: probe.uri },
+                    position: probe.position
+                },
+                { deadline }
+            )
         )
         const probeClassification = classifyDefinitionResult(requestUri, probeResult, ctx.savedInitParams?.rootUri ?? null)
         logger.debug('proxy', `textDocument/definition probe uri=${requestUri} classification=${probeClassification.kind} count=${probeClassification.count}`)
         return probeClassification.kind === 'empty' || probeClassification.kind === 'self' ? null : finalizeDefinitionResult(ctx, requestUri, probeResult)
     } catch (err: unknown) {
+        if (err instanceof RequestDeadlineExceededError) {
+            throw err
+        }
         const msg = err instanceof Error ? err.message : String(err)
         logger.warn('proxy', `textDocument/definition probe ${requestUri} ERROR: ${msg}`)
         return null
     } finally {
-        safeSendNotification(ctx.currentVtsls, 'textDocument/didClose', {
-            textDocument: { uri: probe.uri }
-        })
+        if (probeConn === ctx.currentVtsls) {
+            safeSendNotification(probeConn, 'textDocument/didClose', {
+                textDocument: { uri: probe.uri }
+            })
+        }
     }
 }
 
-export async function requestImportSourceDefinition(ctx: ProxyContext, requestUri: string, params: unknown): Promise<unknown | null> {
+export async function requestImportSourceDefinition(
+    ctx: ProxyContext,
+    requestUri: string,
+    params: unknown,
+    deadline: RequestDeadline
+): Promise<unknown | null> {
     const requestPosition = extractRequestPosition(params)
     if (requestPosition === null) {
         return null
@@ -274,10 +309,16 @@ export async function requestImportSourceDefinition(ctx: ProxyContext, requestUr
 
     try {
         const sourceResult = normalizeDefinitionResult(
-            await sendDownstreamRequest(ctx, 'vtsls', 'workspace/executeCommand', {
-                command: 'typescript.goToSourceDefinition',
-                arguments: [requestUri, normalizedPosition]
-            })
+            await sendDownstreamRequest(
+                ctx,
+                'vtsls',
+                'workspace/executeCommand',
+                {
+                    command: 'typescript.goToSourceDefinition',
+                    arguments: [requestUri, normalizedPosition]
+                },
+                { deadline }
+            )
         )
         const sourceClassification = classifyDefinitionResult(requestUri, sourceResult, ctx.savedInitParams?.rootUri ?? null)
         logger.debug(
@@ -286,6 +327,9 @@ export async function requestImportSourceDefinition(ctx: ProxyContext, requestUr
         )
         return sourceClassification.kind === 'empty' || sourceClassification.kind === 'self' ? null : finalizeDefinitionResult(ctx, requestUri, sourceResult)
     } catch (err: unknown) {
+        if (err instanceof RequestDeadlineExceededError) {
+            throw err
+        }
         const msg = err instanceof Error ? err.message : String(err)
         logger.warn('proxy', `textDocument/definition sourceDefinition ${requestUri} ERROR: ${msg}`)
         return null
@@ -360,9 +404,10 @@ export async function requestRecoveredVueDefinition(
     normalizedTemplateParams: {
         params: unknown
         normalizedPosition: Position
-    } | null
+    } | null,
+    deadline: RequestDeadline
 ): Promise<unknown | null> {
-    const recoveredAttempt = await tryDefinitionRequest(ctx, 'vtsls', params)
+    const recoveredAttempt = await tryDefinitionRequest(ctx, 'vtsls', params, deadline)
     if (!recoveredAttempt.timedOut) {
         const recoveredResult = normalizeDefinitionResult(recoveredAttempt.result)
         const recoveredClassification = classifyDefinitionResult(requestUri, recoveredResult, ctx.savedInitParams?.rootUri ?? null)
@@ -383,7 +428,7 @@ export async function requestRecoveredVueDefinition(
         }
 
         if (normalizedTemplateParams !== null) {
-            const normalizedResult = normalizeDefinitionResult((await tryDefinitionRequest(ctx, 'vtsls', normalizedTemplateParams.params)).result)
+            const normalizedResult = normalizeDefinitionResult((await tryDefinitionRequest(ctx, 'vtsls', normalizedTemplateParams.params, deadline)).result)
             const normalizedClassification = classifyDefinitionResult(requestUri, normalizedResult, ctx.savedInitParams?.rootUri ?? null)
             logger.debug(
                 'proxy',
@@ -397,12 +442,12 @@ export async function requestRecoveredVueDefinition(
         logger.warn('proxy', `textDocument/definition recovered timeout uri=${requestUri}`)
     }
 
-    const sourceResult = await requestImportSourceDefinition(ctx, requestUri, params)
+    const sourceResult = await requestImportSourceDefinition(ctx, requestUri, params, deadline)
     if (sourceResult !== null) {
         return sourceResult
     }
 
-    const probeResult = await requestImportDefinitionProbe(ctx, requestUri, params)
+    const probeResult = await requestImportDefinitionProbe(ctx, requestUri, params, deadline)
     if (probeResult !== null) {
         return probeResult
     }
@@ -420,19 +465,20 @@ export async function requestWithVueDefinitionRetry(
     _conn: MessageConnection,
     params: unknown,
     target: 'vtsls' | 'vue_ls',
-    requestUri: string | null
+    requestUri: string | null,
+    deadline: RequestDeadline
 ): Promise<unknown> {
     if (target !== 'vtsls' || requestUri === null || !isVueUri(requestUri)) {
-        const initialResult = normalizeDefinitionResult(await sendDownstreamRequest(ctx, target, 'textDocument/definition', params))
+        const initialResult = normalizeDefinitionResult(await sendDownstreamRequest(ctx, target, 'textDocument/definition', params, { deadline }))
         if (target === 'vtsls' && requestUri !== null && isScriptLikeUri(requestUri)) {
             const classification = classifyDefinitionResult(requestUri, initialResult, ctx.savedInitParams?.rootUri ?? null)
             logger.debug('proxy', `textDocument/definition initial uri=${requestUri} classification=${classification.kind} count=${classification.count}`)
             if (classification.kind === 'empty' || classification.kind === 'self') {
-                const sourceResult = await requestImportSourceDefinition(ctx, requestUri, params)
+                const sourceResult = await requestImportSourceDefinition(ctx, requestUri, params, deadline)
                 if (sourceResult !== null) {
                     return sourceResult
                 }
-                const probeResult = await requestImportDefinitionProbe(ctx, requestUri, params)
+                const probeResult = await requestImportDefinitionProbe(ctx, requestUri, params, deadline)
                 if (probeResult !== null) {
                     return probeResult
                 }
@@ -443,13 +489,13 @@ export async function requestWithVueDefinitionRetry(
 
     const normalizedTemplateParams = buildNormalizedVueTemplateParams(ctx, requestUri, params)
     const vueFallbackParams = normalizedTemplateParams?.params ?? params
-    const initialAttempt = await tryDefinitionRequest(ctx, 'vtsls', params)
+    const initialAttempt = await tryDefinitionRequest(ctx, 'vtsls', params, deadline)
     const initialResult = normalizeDefinitionResult(initialAttempt.result)
 
     if (initialAttempt.timedOut) {
         logger.warn('proxy', `textDocument/definition initial timeout uri=${requestUri} fallback=vue_ls`)
-        const recoveryPromise = maybeRecoverVtslsAfterTimeout(ctx, 'textDocument/definition')
-        const vueFallback = await requestVueLsDefinitionFallback(ctx, requestUri, vueFallbackParams, 'initial-timeout')
+        const recoveryPromise = maybeRecoverVtslsAfterTimeout(ctx, 'textDocument/definition', initialAttempt.timedOutConnection)
+        const vueFallback = await requestVueLsDefinitionFallback(ctx, requestUri, vueFallbackParams, 'initial-timeout', deadline)
         if (vueFallback !== null) {
             return vueFallback
         }
@@ -458,8 +504,8 @@ export async function requestWithVueDefinitionRetry(
             return componentFallback
         }
         if (recoveryPromise !== null) {
-            await recoveryPromise
-            const recoveredResult = await requestRecoveredVueDefinition(ctx, requestUri, params, normalizedTemplateParams)
+            await deadline.race(recoveryPromise)
+            const recoveredResult = await requestRecoveredVueDefinition(ctx, requestUri, params, normalizedTemplateParams, deadline)
             if (recoveredResult !== null) {
                 return recoveredResult
             }
@@ -483,7 +529,7 @@ export async function requestWithVueDefinitionRetry(
 
     if (normalizedTemplateParams !== null) {
         try {
-            const normalizedResult = normalizeDefinitionResult((await tryDefinitionRequest(ctx, target, normalizedTemplateParams.params)).result)
+            const normalizedResult = normalizeDefinitionResult((await tryDefinitionRequest(ctx, target, normalizedTemplateParams.params, deadline)).result)
             const normalizedClassification = classifyDefinitionResult(requestUri, normalizedResult, ctx.savedInitParams?.rootUri ?? null)
             logger.debug(
                 'proxy',
@@ -493,6 +539,9 @@ export async function requestWithVueDefinitionRetry(
                 return finalizeDefinitionResult(ctx, requestUri, normalizedResult)
             }
         } catch (err: unknown) {
+            if (err instanceof RequestDeadlineExceededError) {
+                throw err
+            }
             const msg = err instanceof Error ? err.message : String(err)
             logger.warn('proxy', `textDocument/definition template-normalized ${requestUri} ERROR: ${msg}`)
         }
@@ -503,7 +552,7 @@ export async function requestWithVueDefinitionRetry(
         return componentFallback
     }
 
-    const vueFallback = await requestVueLsDefinitionFallback(ctx, requestUri, vueFallbackParams, `initial-${classification.kind}`)
+    const vueFallback = await requestVueLsDefinitionFallback(ctx, requestUri, vueFallbackParams, `initial-${classification.kind}`, deadline)
     if (vueFallback !== null) {
         return vueFallback
     }
@@ -517,20 +566,20 @@ export async function requestWithVueDefinitionRetry(
         'proxy',
         `textDocument/definition retry scheduled uri=${requestUri} delay=${VUE_DEFINITION_RETRY_DELAY_MS}ms classification=${classification.kind}`
     )
-    await new Promise<void>((resolve) => setTimeout(resolve, VUE_DEFINITION_RETRY_DELAY_MS))
+    await deadline.sleep(VUE_DEFINITION_RETRY_DELAY_MS)
 
     try {
-        const retryAttempt = await tryDefinitionRequest(ctx, target, params)
+        const retryAttempt = await tryDefinitionRequest(ctx, target, params, deadline)
         if (retryAttempt.timedOut) {
             logger.warn('proxy', `textDocument/definition retry timeout uri=${requestUri} fallback=vue_ls`)
-            const recoveryPromise = maybeRecoverVtslsAfterTimeout(ctx, 'textDocument/definition')
-            const retryVueFallback = await requestVueLsDefinitionFallback(ctx, requestUri, vueFallbackParams, 'retry-timeout')
+            const recoveryPromise = maybeRecoverVtslsAfterTimeout(ctx, 'textDocument/definition', retryAttempt.timedOutConnection)
+            const retryVueFallback = await requestVueLsDefinitionFallback(ctx, requestUri, vueFallbackParams, 'retry-timeout', deadline)
             if (retryVueFallback !== null) {
                 return retryVueFallback
             }
             if (recoveryPromise !== null) {
-                await recoveryPromise
-                const recoveredResult = await requestRecoveredVueDefinition(ctx, requestUri, params, normalizedTemplateParams)
+                await deadline.race(recoveryPromise)
+                const recoveredResult = await requestRecoveredVueDefinition(ctx, requestUri, params, normalizedTemplateParams, deadline)
                 if (recoveredResult !== null) {
                     return recoveredResult
                 }
@@ -548,15 +597,15 @@ export async function requestWithVueDefinitionRetry(
             }
         }
         if (retryClassification.kind === 'empty' || retryClassification.kind === 'self') {
-            const retryVueFallback = await requestVueLsDefinitionFallback(ctx, requestUri, vueFallbackParams, `retry-${retryClassification.kind}`)
+            const retryVueFallback = await requestVueLsDefinitionFallback(ctx, requestUri, vueFallbackParams, `retry-${retryClassification.kind}`, deadline)
             if (retryVueFallback !== null) {
                 return retryVueFallback
             }
-            const sourceResult = await requestImportSourceDefinition(ctx, requestUri, params)
+            const sourceResult = await requestImportSourceDefinition(ctx, requestUri, params, deadline)
             if (sourceResult !== null) {
                 return sourceResult
             }
-            const probeResult = await requestImportDefinitionProbe(ctx, requestUri, params)
+            const probeResult = await requestImportDefinitionProbe(ctx, requestUri, params, deadline)
             if (probeResult !== null) {
                 return probeResult
             }
@@ -568,6 +617,9 @@ export async function requestWithVueDefinitionRetry(
         }
         return finalizeDefinitionResult(ctx, requestUri, retryResult)
     } catch (err: unknown) {
+        if (err instanceof RequestDeadlineExceededError) {
+            throw err
+        }
         const msg = err instanceof Error ? err.message : String(err)
         logger.warn('proxy', `textDocument/definition retry ${requestUri} ERROR: ${msg}`)
         return finalizeDefinitionResult(ctx, requestUri, initialResult)

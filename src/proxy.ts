@@ -14,7 +14,7 @@ import {
     forwardRequest
 } from './proxy-handlers.js'
 import { recoverVtsls, recoverVueLs, setupVtslsCrashRecovery, setupVueLsCrashRecovery } from './proxy-recovery.js'
-import { safeSendNotification } from './proxy-communication.js'
+import { safeSendNotification, sendVueLsNotification } from './proxy-communication.js'
 import type { DocumentStore } from './documents.js'
 import * as logger from './logger.js'
 
@@ -34,6 +34,29 @@ export function setupProxy(
 
     ctx.currentVtsls.listen()
     ctx.currentVueLs.listen()
+
+    // Crash recovery is armed only once both children have initialized. A child that
+    // dies before then cannot be recovered, and vscode-jsonrpc leaves its in-flight
+    // `initialize` unsettled on close, so the client's initialize would hang forever.
+    // A death is only recorded until the client initializes; the initialize handler
+    // acts on it, so a proxy that is never initialized stays inert.
+    let crashRecoveryArmed = false
+    let initializeStarted = false
+    let closedBeforeArmed: string | null = null
+    const startupDeathReason = (): string => `${closedBeforeArmed} exited before initialization completed`
+    const watchForStartupDeath = (conn: MessageConnection, name: string): void => {
+        conn.onClose(() => {
+            if (crashRecoveryArmed) {
+                return
+            }
+            closedBeforeArmed ??= name
+            if (initializeStarted) {
+                ctx.exitUnrecoverable(startupDeathReason())
+            }
+        })
+    }
+    watchForStartupDeath(ctx.currentVtsls, 'vtsls')
+    watchForStartupDeath(ctx.currentVueLs, 'vue_ls')
 
     // Wire recovery callbacks (breaks circular dep between recovery and handlers)
     const vtslsSetupHandlers = (conn: MessageConnection): void => {
@@ -68,7 +91,22 @@ export function setupProxy(
     setupPullDiagnosticHandler(ctx)
 
     // Initialize handler
+    // Answering `initialize` successfully resets the client's crash counter, so it must
+    // not succeed once a child has died or the proxy has started to go down, even if
+    // the remaining child goes on to answer its own initialize.
+    const failInitializeIfGoingDown = (): void => {
+        if (closedBeforeArmed !== null) {
+            ctx.exitUnrecoverable(startupDeathReason())
+            throw new Error(startupDeathReason())
+        }
+        if (ctx.shuttingDown) {
+            throw new Error('vue-ts-lsp is shutting down')
+        }
+    }
+
     upstream.onRequest('initialize', async (params: InitializeParams) => {
+        initializeStarted = true
+        failInitializeIfGoingDown()
         ctx.savedInitParams = params
         applyWorkspaceConfigFromInitParams(ctx, params)
         logger.info('proxy', 'initialize: starting initialization sequence')
@@ -78,6 +116,7 @@ export function setupProxy(
         // vue_ls starts sending tsserver/request during initialize, so vtsls has to be ready first.
         logger.info('proxy', 'initialize: spawning vtsls')
         const vtslsInitResult = await ctx.currentVtsls.sendRequest('initialize', buildVtslsInitParams(params, vueTypescriptPluginLocation))
+        failInitializeIfGoingDown()
         logger.info('proxy', `initialize: vtsls capabilities: ${JSON.stringify((vtslsInitResult as Record<string, unknown>).capabilities)}`)
 
         safeSendNotification(ctx.currentVtsls, 'initialized', {})
@@ -88,10 +127,12 @@ export function setupProxy(
 
         logger.info('proxy', 'initialize: spawning vue_ls')
         const vueLsInitResult = await ctx.currentVueLs.sendRequest('initialize', buildVueLsInitParams(params))
+        failInitializeIfGoingDown()
         logger.info('proxy', `initialize: vue_ls capabilities: ${JSON.stringify((vueLsInitResult as Record<string, unknown>).capabilities)}`)
 
         setupVtslsCrashRecovery(ctx, ctx.currentVtsls, ctx.recoverVtsls)
         setupVueLsCrashRecovery(ctx, ctx.currentVueLs, ctx.recoverVueLs)
+        crashRecoveryArmed = true
         ctx.initializeCompletedAt = Date.now()
 
         return {
@@ -162,20 +203,40 @@ export function setupProxy(
         return null
     })
 
+    // Sticky: once a child is unrecoverable, every exit path reports the failure.
+    let exitCode = 0
+
     function flushLogsAndExit(): void {
         if (exitStarted) {
             return
         }
         exitStarted = true
-        void Promise.resolve(logger.closeFileLogging()).finally(() => process.exit(0))
+        void Promise.resolve(logger.closeFileLogging()).finally(() => process.exit(exitCode))
     }
 
-    upstream.onNotification('exit', () => {
+    function exitChildrenAndProcess(): void {
         stopRecovery()
         safeSendNotification(ctx.currentVtsls, 'exit')
-        safeSendNotification(ctx.currentVueLs, 'exit')
+        sendVueLsNotification(ctx, 'exit')
         flushLogsAndExit()
-    })
+    }
+
+    upstream.onNotification('exit', exitChildrenAndProcess)
+
+    // Without vtsls (or with either child dead before initialize completes) the proxy is
+    // permanently broken. Claude Code restarts an LSP server only when its process exits
+    // non-zero (or dies from a signal) — an exit code of 0 leaves it marked as running
+    // forever — so run the same shutdown-then-exit sequence the client would drive, but
+    // report failure.
+    ctx.exitUnrecoverable = (reason: string): void => {
+        if (ctx.shuttingDown) {
+            return
+        }
+        logger.error('proxy', `${reason}; stopping child servers and exiting with code 1 so the client can restart the proxy`)
+        exitCode = 1
+        shutdownStarted = true
+        void shutdownChildren().then(exitChildrenAndProcess, exitChildrenAndProcess)
+    }
 
     const shutdownOnSignal = () => {
         if (shutdownStarted) {

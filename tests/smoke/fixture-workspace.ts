@@ -95,6 +95,69 @@ export const smokeEnabled =
     fs.existsSync(GENERATED_TYPES_PATH) &&
     fs.existsSync(FIXTURE_NODE_MODULES)
 
+// Smoke tests that need files of their own create them in a scratch directory inside
+// the fixture workspace, where the fixture's tsconfig picks them up. The name carries
+// the pid of the run that owns it. `.gitignore` and `.prettierignore` list the same
+// pattern, so a directory left by a killed run can never be committed or fail the
+// format check.
+const SMOKE_SCRATCH_PARENT = path.join(PROJECT_ROOT, 'app', 'js')
+const SMOKE_SCRATCH_NAME = /^__.+_smoke_(\d+)__$/
+
+export interface SmokeScratchDirectory {
+    path: string
+    /** Creates the directory empty, replacing whatever an earlier use left in it. */
+    create(): void
+    remove(): void
+}
+
+/** Computes the path only; nothing touches the disk until `create()`. */
+export function smokeScratchDirectory(label: string): SmokeScratchDirectory {
+    const directory = path.join(SMOKE_SCRATCH_PARENT, `__${label}_smoke_${process.pid}__`)
+    const remove = (): void => fs.rmSync(directory, { recursive: true, force: true })
+    return {
+        path: directory,
+        create: () => {
+            remove()
+            fs.mkdirSync(directory, { recursive: true })
+        },
+        remove
+    }
+}
+
+/**
+ * Removes scratch directories whose owning process is gone. The smoke file runs this
+ * once before its first test, so a directory left by a killed run (deliberate type
+ * errors included) is out of the fixture's tsconfig scope before any server starts.
+ */
+export function removeStaleSmokeScratchDirectories(parent = SMOKE_SCRATCH_PARENT): string[] {
+    let names: string[]
+    try {
+        names = fs.readdirSync(parent)
+    } catch {
+        return []
+    }
+    const removed: string[] = []
+    for (const name of names) {
+        const owner = SMOKE_SCRATCH_NAME.exec(name)?.[1]
+        if (owner === undefined || isProcessAlive(Number(owner))) {
+            continue
+        }
+        fs.rmSync(path.join(parent, name), { recursive: true, force: true })
+        removed.push(name)
+    }
+    return removed
+}
+
+function isProcessAlive(pid: number): boolean {
+    try {
+        process.kill(pid, 0)
+        return true
+    } catch (error: unknown) {
+        // EPERM: the process exists but belongs to someone else.
+        return (error as NodeJS.ErrnoException).code === 'EPERM'
+    }
+}
+
 function indexToPosition(text: string, index: number): { line: number; character: number } {
     const prior = text.slice(0, index).split('\n')
     return { line: prior.length - 1, character: prior[prior.length - 1]!.length }

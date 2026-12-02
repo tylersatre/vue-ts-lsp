@@ -31,7 +31,7 @@ Report which checks ran and whether smoke tests were skipped. CI runs repository
 
 ## AI-Assisted Contributions
 
-[AGENTS.md](AGENTS.md) is the shared instruction source for coding agents, including Codex using GPT-6 Astra. Keep repository guidance there; [CLAUDE.md](CLAUDE.md) imports it for Claude Code. These instructions guide work on this repository; they do not select the coding agent's model or change the proxy's supported client.
+[AGENTS.md](AGENTS.md) is the shared instruction source for coding agents. Keep agent-neutral repository guidance there; [CLAUDE.md](CLAUDE.md) imports it and adds Claude Code-specific guidance (questions, subagents, and subagent models). These instructions guide work on this repository; they do not change the proxy's supported client.
 
 ## Architecture
 

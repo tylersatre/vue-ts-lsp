@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -23,6 +24,26 @@ export function resolveVueTypescriptPluginLocation(): string {
     return path.dirname(entryPoint)
 }
 
+/**
+ * The `lib` directory of the proxy's own TypeScript, for `vtsls.typescript.globalTsdk`:
+ * the tsserver vtsls runs when the workspace has no usable TypeScript of its own. That
+ * includes a workspace on TypeScript 7, whose `lib` has no `tsserver.js`; vtsls skips it
+ * without a message. Without this setting the fallback is the older TypeScript vtsls
+ * bundles, a different version from the one the proxy's own AST helpers run on.
+ *
+ * Returns null when the directory has no `tsserver.js`. The setting is then left out
+ * rather than handing vtsls a path it cannot run, and vtsls uses its bundled copy.
+ */
+export function resolveProxyTsdk(resolveTypescript: () => string = () => createRequire(import.meta.url).resolve('typescript')): string | null {
+    try {
+        // The package's main module is lib/typescript.js, next to tsserver.js.
+        const lib = path.dirname(resolveTypescript())
+        return fs.existsSync(path.join(lib, 'tsserver.js')) ? lib : null
+    } catch {
+        return null
+    }
+}
+
 // 'requestTime' is deliberately absent: vtsls lowercases the value before comparing
 // against the literal 'requestTime', so it can never match and silently means 'off'.
 const TSSERVER_LOG_LEVELS = new Set(['off', 'terse', 'normal', 'verbose'])
@@ -41,9 +62,12 @@ function tsserverLogLevel(): string {
 }
 
 export function buildVtslsSettings(vueTypescriptPluginLocation: string) {
+    const proxyTsdk = resolveProxyTsdk()
     return {
         vtsls: {
+            // A workspace TypeScript that ships tsserver.js wins; globalTsdk is the fallback.
             autoUseWorkspaceTsdk: true,
+            ...(proxyTsdk === null ? {} : { typescript: { globalTsdk: proxyTsdk } }),
             tsserver: {
                 globalPlugins: [
                     {

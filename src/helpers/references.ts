@@ -3,16 +3,8 @@ import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 import type { Position, Range } from 'vscode-languageserver-protocol'
 
-import type { ReferenceTarget, ReferenceTargetKind, TextDocumentContentChangeLike } from './types.js'
-import {
-    lineCharToOffset,
-    offsetToPosition,
-    offsetsToRange,
-    clampPositionToText,
-    inferReplacementProbeOffsets,
-    rangeContains,
-    rangeSpan
-} from './position-utils.js'
+import type { ReferenceTarget, ReferenceTargetKind } from './types.js'
+import { lineCharToOffset, offsetsToRange, rangeContains } from './position-utils.js'
 import { findNodeAtOffset, collectParseTargets, getExtension, isFunctionLikeInitializer, hasExportModifier } from './ast-utils.js'
 import { isIdentifierChar, extractIdentifierAtPosition } from './identifiers.js'
 import { collectVueTemplateIdentifierRanges } from './vue-template.js'
@@ -191,31 +183,8 @@ export function findReferenceTargetAtPosition(uri: string, text: string, positio
     return null
 }
 
-export function findEnclosingReferenceTargetAtPosition(uri: string, text: string, position: Position): ReferenceTarget | null {
-    let best: ReferenceTarget | null = null
-
-    for (const target of collectParseTargets(uri, text)) {
-        const sourceFile = ts.createSourceFile(target.filename, target.content, ts.ScriptTarget.Latest, true, target.scriptKind)
-
-        const visit = (node: ts.Node): void => {
-            const match = buildReferenceTargetMatch(node, sourceFile, target.contentStart, text)
-            if (match !== null && rangeContains(match.range, position)) {
-                if (best === null || rangeSpan(match.range) < rangeSpan(best.range)) {
-                    best = match
-                }
-            }
-            ts.forEachChild(node, visit)
-        }
-
-        visit(sourceFile)
-    }
-
-    return best
-}
-
-// One TS parse serves every identifier query against the same text: the workspace
-// reference fallback asks about up to 3 identifiers per file per edit, and a fresh
-// parse per identifier was the dominant per-edit cost. Content-validated (a text
+// One TS parse serves every identifier query against the same text: a fresh parse
+// per query was the dominant cost of the workspace fallback scans. Content-validated (a text
 // mismatch reparses), so staleness is impossible. Resident memory is bounded by the
 // entry cap (the hard limit — there is no timer, so a fully idle session retains up
 // to that many entries) plus per-URI eviction and an expired-entry sweep, both wired
@@ -300,83 +269,4 @@ export function collectIdentifierReferencesInDocument(uri: string, text: string,
     }
 
     return locations
-}
-
-export function collectReferenceTargetsForChanges(
-    uri: string,
-    oldText: string | null,
-    newText: string,
-    changes: ReadonlyArray<TextDocumentContentChangeLike>
-): ReferenceTarget[] {
-    const probes: Array<{
-        text: string
-        position: Position
-        source: 'old' | 'new'
-    }> = []
-    const seenProbes = new Set<string>()
-    const pushProbe = (source: 'old' | 'new', text: string, position: Position): void => {
-        const clamped = clampPositionToText(text, position)
-        const key = `${source}:${clamped.line}:${clamped.character}`
-        if (seenProbes.has(key)) {
-            return
-        }
-        seenProbes.add(key)
-        probes.push({ text, position: clamped, source })
-    }
-
-    for (const change of changes) {
-        if (change.range !== undefined) {
-            pushProbe('new', newText, change.range.start)
-            if (oldText !== null) {
-                pushProbe('old', oldText, change.range.start)
-            }
-            continue
-        }
-
-        if (oldText === null) {
-            pushProbe('new', newText, { line: 0, character: 0 })
-            continue
-        }
-
-        const diff = inferReplacementProbeOffsets(oldText, newText)
-        if (diff === null) {
-            pushProbe('new', newText, { line: 0, character: 0 })
-            pushProbe('old', oldText, { line: 0, character: 0 })
-            continue
-        }
-
-        for (const offset of diff.newOffsets) {
-            pushProbe('new', newText, offsetToPosition(newText, offset))
-        }
-        for (const offset of diff.oldOffsets) {
-            pushProbe('old', oldText, offsetToPosition(oldText, offset))
-        }
-    }
-
-    const targets: ReferenceTarget[] = []
-    const seenTargets = new Set<string>()
-    for (const probe of probes) {
-        // Edits affect the enclosing declaration even when the changed token is a parameter or return type.
-        const target = findEnclosingReferenceTargetAtPosition(uri, probe.text, probe.position) ?? findReferenceTargetAtPosition(uri, probe.text, probe.position)
-        if (target === null) {
-            continue
-        }
-
-        const key = [
-            target.name,
-            target.kind,
-            target.selectionRange.start.line,
-            target.selectionRange.start.character,
-            target.selectionRange.end.line,
-            target.selectionRange.end.character
-        ].join(':')
-        if (seenTargets.has(key)) {
-            continue
-        }
-
-        seenTargets.add(key)
-        targets.push(target)
-    }
-
-    return targets
 }

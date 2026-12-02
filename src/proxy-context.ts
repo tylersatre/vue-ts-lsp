@@ -5,8 +5,16 @@ import { DiagnosticsStore } from './diagnostics.js'
 import { createWorkspaceScanCache, type WorkspaceScanCache } from './proxy-workspace.js'
 import { RetryTracker } from './recovery.js'
 import type { WorkspaceConfig } from './config.js'
-import type { CrashRecoveryOptions, DiagnosticNudgeChannel, DiagnosticNudgeChannelState, PathAliasConfig, RecentPositionContext } from './proxy-types.js'
-import { DOWNSTREAM_REQUEST_TIMEOUT_MS, RECOVERY_STABILITY_WINDOW_MS } from './proxy-types.js'
+import type {
+    CrashRecoveryOptions,
+    DiagnosticNudgeChannel,
+    DiagnosticNudgeChannelState,
+    OpenDocumentsGeterrState,
+    PathAliasConfig,
+    RecentPositionContext,
+    TemporaryVtslsDocument
+} from './proxy-types.js'
+import { DOWNSTREAM_REQUEST_TIMEOUT_MS, RECOVERY_STABILITY_WINDOW_MS, REQUEST_DEADLINE_MS } from './proxy-types.js'
 
 export interface ProxyContext {
     // Connections (mutable — reassigned during crash recovery)
@@ -33,6 +41,8 @@ export interface ProxyContext {
     recoveryShutdownHandlers: Set<() => void>
     delayMs: number
     requestTimeoutMs: number
+    // Overall budget for one client request, across every stage of its fallback ladder.
+    requestDeadlineMs: number
     vtslsRetry: RetryTracker
     vueLsRetry: RetryTracker
     vtslsRecoveryPromise: Promise<void> | null
@@ -44,9 +54,18 @@ export interface ProxyContext {
     recoveryStabilityWindowMs: number
     vtslsInitialized: boolean
     intentionalRecoveryCloses: Set<MessageConnection>
+    // Published child connections whose close has been observed, i.e. dead children.
+    closedChildConnections: WeakSet<MessageConnection>
+    // Terminal: vue_ls recovery was abandoned and the proxy carries on with vtsls alone.
+    // Nothing restarts vue_ls after this; listeners release requests pending on it.
+    vueLsLost: boolean
+    vueLsLostListeners: Set<() => void>
 
     // Stores
     documentStore: DocumentStore
+    // Documents a fallback stage opened on vtsls for itself, by URI identity; the client
+    // does not have them open (see openTemporaryVtslsDocument).
+    temporaryVtslsDocuments: Map<string, TemporaryVtslsDocument>
     diagnosticsStore: DiagnosticsStore
     pathAliasConfigCache: Map<string, PathAliasConfig[]>
     workspaceScanCache: WorkspaceScanCache
@@ -54,6 +73,7 @@ export interface ProxyContext {
     // Diagnostics nudging
     lastVtslsDiagnosticsAt: Map<string, number>
     diagnosticNudges: Map<DiagnosticNudgeChannel, DiagnosticNudgeChannelState>
+    openDocumentsGeterr: OpenDocumentsGeterrState
 
     // Background queue & tracking
     activeForegroundVtslsRequests: number
@@ -63,6 +83,9 @@ export interface ProxyContext {
     // Recovery callbacks (wired by orchestrator to avoid circular deps)
     recoverVtsls: (reason: string, forceKill?: boolean) => Promise<void>
     recoverVueLs: (reason: string, forceKill?: boolean) => Promise<void>
+    // Fatal-exit callback (wired by orchestrator): vtsls is gone for good, so shut down
+    // what is left and exit non-zero for the client to restart the proxy.
+    exitUnrecoverable: (reason: string) => void
 }
 
 export function createProxyContext(
@@ -91,6 +114,7 @@ export function createProxyContext(
         recoveryShutdownHandlers: new Set(),
         delayMs: crashOptions?.delayMs ?? 1000,
         requestTimeoutMs: crashOptions?.requestTimeoutMs ?? DOWNSTREAM_REQUEST_TIMEOUT_MS,
+        requestDeadlineMs: crashOptions?.requestDeadlineMs ?? REQUEST_DEADLINE_MS,
         vtslsRetry: new RetryTracker(crashOptions?.maxRestarts, crashOptions?.windowMs),
         vueLsRetry: new RetryTracker(crashOptions?.maxRestarts, crashOptions?.windowMs),
         vtslsRecoveryPromise: null,
@@ -100,18 +124,22 @@ export function createProxyContext(
         recoveryStabilityWindowMs: crashOptions?.stabilityWindowMs ?? RECOVERY_STABILITY_WINDOW_MS,
         vtslsInitialized: true,
         intentionalRecoveryCloses: new Set(),
+        closedChildConnections: new WeakSet(),
+        vueLsLost: false,
+        vueLsLostListeners: new Set(),
 
         documentStore: new DocumentStore(),
+        temporaryVtslsDocuments: new Map(),
         diagnosticsStore: new DiagnosticsStore(),
         pathAliasConfigCache: new Map(),
         workspaceScanCache: createWorkspaceScanCache(),
 
         lastVtslsDiagnosticsAt: new Map(),
         diagnosticNudges: new Map([
-            ['vue', { pending: new Map(), queued: new Set() }],
-            ['script', { pending: new Map(), queued: new Set() }],
-            ['script-dependent', { pending: new Map(), queued: new Set() }]
+            ['vue', { pending: new Map() }],
+            ['script', { pending: new Map() }]
         ]),
+        openDocumentsGeterr: { waiting: new Map(), enqueued: false, sends: 0, coveredThrough: 0 },
 
         activeForegroundVtslsRequests: 0,
         vtslsBackgroundQueue: Promise.resolve(),
@@ -119,6 +147,7 @@ export function createProxyContext(
 
         // Placeholder — wired by orchestrator after recovery module is set up
         recoverVtsls: () => Promise.resolve(),
-        recoverVueLs: () => Promise.resolve()
+        recoverVueLs: () => Promise.resolve(),
+        exitUnrecoverable: () => {}
     }
 }

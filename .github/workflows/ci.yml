@@ -34,13 +34,15 @@ jobs:
             # stdout is the JSON-RPC transport: any stray write corrupts the protocol.
             # Every console.* call is banned in src/ (console.debug/log/info write to
             # stdout; the rest are banned as policy — use the logger). The one
-            # legitimate process.stdout reference (the StreamMessageWriter in
-            # src/upstream.ts) is excluded explicitly. Not catchable here: dynamic
-            # forms like console['log'], fs.writeSync(1, ...), or piping to
-            # process.stdout via an alias.
+            # legitimate process.stdout reference (the stdout guard in
+            # src/upstream.ts, which owns the transport and diverts every other
+            # write to stderr) is excluded by a filter anchored to that file and to
+            # the whole line, so no other line, in that file or any other, slips
+            # through. Not catchable here: dynamic forms like console['log'],
+            # fs.writeSync(1, ...), or piping to process.stdout via an alias.
             - name: Stdout safety check
               run: |
-                  if grep -rnE 'console\.[A-Za-z]+\(|process\.stdout' src/ | grep -v 'StreamMessageWriter(process.stdout)'; then
+                  if grep -rnE 'console\.[A-Za-z]+\(|process\.stdout' src/ | grep -vE '^src/upstream\.ts:[0-9]+: *const stdout = process\.stdout$'; then
                     echo "::error::stdout-writing call found in source — stdout is the JSON-RPC transport"
                     exit 1
                   fi

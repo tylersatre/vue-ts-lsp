@@ -2,3 +2,4 @@ node_modules/
 dist/
 coverage/
 tests/fixtures/app-workspace/node_modules/
+tests/fixtures/app-workspace/app/js/__*_smoke_*__/

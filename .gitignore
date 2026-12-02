@@ -26,3 +26,6 @@ npm-debug.log*
 
 # Coverage
 coverage/
+
+# Smoke-test scratch directories (removed after each run; a killed run can leave one behind)
+tests/fixtures/app-workspace/app/js/__*_smoke_*__/

@@ -1,14 +1,15 @@
-import { pathToFileURL } from 'node:url'
 import type { ProxyContext } from './proxy-context.js'
 import { DownstreamRequestTimeoutError, WORKSPACE_SYMBOL_CONTEXT_MAX_AGE_MS, WORKSPACE_SYMBOL_TIMEOUT_MS } from './proxy-types.js'
 import { sendDownstreamRequest, summarizeResultCount } from './proxy-communication.js'
-import { getWorkspaceRootPath, listWorkspaceSourceFiles, getDocumentText } from './proxy-workspace.js'
+import { getWorkspaceRootPath, getDocumentText, WorkspaceScanSlice, forEachWorkspaceSourceFileSliced } from './proxy-workspace.js'
 import { extractRequestPosition } from './helpers/identifiers.js'
 import { extractIdentifierAtPosition } from './helpers/identifiers.js'
 import { isInternalProbeUri } from './helpers/probes.js'
 import { collectWorkspaceSymbols, normalizeDocumentSymbolKinds } from './helpers/symbols.js'
+import type { SymbolMatch } from './helpers/types.js'
 import { isDefinitionMirrorUri } from './definition-mirrors.js'
 import { routeRequest } from './router.js'
+import type { RequestDeadline } from './helpers/request-deadline.js'
 import * as logger from './logger.js'
 
 export function rememberPositionContext(ctx: ProxyContext, requestUri: string | null, params: unknown): void {
@@ -76,7 +77,12 @@ export function buildWorkspaceSymbolParams(ctx: ProxyContext, params: unknown): 
     return { ...(params as Record<string, unknown>), query: identifier }
 }
 
-export function buildLocalWorkspaceSymbolFallback(ctx: ProxyContext, params: unknown): unknown[] {
+/**
+ * Scans the workspace for symbols matching the query, in time slices that leave the
+ * event loop free in between. Rejects with the deadline error when the deadline passes;
+ * a partial scan is never returned.
+ */
+export async function buildLocalWorkspaceSymbolFallback(ctx: ProxyContext, params: unknown, deadline: RequestDeadline): Promise<unknown[]> {
     if (params === null || typeof params !== 'object' || !('query' in params) || typeof (params as { query: unknown }).query !== 'string') {
         return []
     }
@@ -88,15 +94,26 @@ export function buildLocalWorkspaceSymbolFallback(ctx: ProxyContext, params: unk
     }
 
     const queryLower = query.toLowerCase()
-    const matches = listWorkspaceSourceFiles(ctx, workspaceRootPath)
-        .flatMap((filePath) => {
-            const uri = pathToFileURL(filePath).href
+    const candidates: SymbolMatch[] = []
+    await forEachWorkspaceSourceFileSliced(
+        ctx,
+        workspaceRootPath,
+        new WorkspaceScanSlice(deadline),
+        `workspace/symbol local fallback scan query="${query}"`,
+        (uri) => {
             const text = getDocumentText(ctx, uri)
             if (text === null) {
-                return []
+                return
             }
-            return collectWorkspaceSymbols(text, uri).filter((symbol) => symbol.name.toLowerCase().includes(queryLower))
-        })
+            for (const symbol of collectWorkspaceSymbols(text, uri)) {
+                if (symbol.name.toLowerCase().includes(queryLower)) {
+                    candidates.push(symbol)
+                }
+            }
+        }
+    )
+
+    const matches = candidates
         .sort((left, right) => {
             const leftName = left.name.toLowerCase()
             const rightName = right.name.toLowerCase()
@@ -131,29 +148,30 @@ export function buildLocalWorkspaceSymbolFallback(ctx: ProxyContext, params: unk
     }))
 }
 
-export async function requestWithWorkspaceSymbolFallback(ctx: ProxyContext, params: unknown): Promise<unknown> {
+export async function requestWithWorkspaceSymbolFallback(ctx: ProxyContext, params: unknown, deadline: RequestDeadline): Promise<unknown> {
     const timeoutMs = Math.min(ctx.requestTimeoutMs, WORKSPACE_SYMBOL_TIMEOUT_MS)
 
     try {
         return await sendDownstreamRequest(ctx, 'vtsls', 'workspace/symbol', params, {
             retryOnTimeout: false,
-            timeoutMs
+            timeoutMs,
+            deadline
         })
     } catch (err: unknown) {
         if (!(err instanceof DownstreamRequestTimeoutError)) {
             throw err
         }
 
-        const fallback = buildLocalWorkspaceSymbolFallback(ctx, params)
+        const fallback = await buildLocalWorkspaceSymbolFallback(ctx, params, deadline)
         logger.warn('proxy', `workspace/symbol timed out after ${timeoutMs}ms; returning local fallback results=${summarizeResultCount(fallback)}`)
         return fallback
     }
 }
 
-export async function requestDocumentSymbols(ctx: ProxyContext, uri: string): Promise<unknown> {
+export async function requestDocumentSymbols(ctx: ProxyContext, uri: string, deadline: RequestDeadline): Promise<unknown> {
     const params = { textDocument: { uri } }
     const target = routeRequest('textDocument/documentSymbol', params)
-    const result = await sendDownstreamRequest(ctx, target, 'textDocument/documentSymbol', params)
+    const result = await sendDownstreamRequest(ctx, target, 'textDocument/documentSymbol', params, { deadline })
     const text = getDocumentText(ctx, uri)
     if (text === null) {
         return result

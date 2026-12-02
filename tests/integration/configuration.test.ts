@@ -78,6 +78,20 @@ describe('workspace/configuration handling', () => {
         expect(arr[0]).toHaveProperty('vtsls')
     })
 
+    it("leaves vtsls.typescript.globalTsdk out when the proxy's TypeScript has no tsserver.js", async () => {
+        // The mocked resolver above points at a directory without a tsserver.js.
+        setupProxy(upstream as unknown as MessageConnection, vtslsConn as unknown as MessageConnection, vueLsConn as unknown as MessageConnection)
+        await upstream.triggerRequest('initialize', initParams)
+
+        const result = (await vtslsConn.triggerRequest('workspace/configuration', {
+            items: [{}, { section: 'vtsls.typescript.globalTsdk' }]
+        })) as [{ vtsls: Record<string, unknown> }, unknown]
+
+        expect(result[0].vtsls).not.toHaveProperty('typescript')
+        expect(result[0].vtsls['autoUseWorkspaceTsdk']).toBe(true)
+        expect(result[1]).toBeNull()
+    })
+
     it('responds to workspace/configuration from vue_ls with vue settings', async () => {
         setupProxy(upstream as unknown as MessageConnection, vtslsConn as unknown as MessageConnection, vueLsConn as unknown as MessageConnection)
         await upstream.triggerRequest('initialize', initParams)

@@ -71,6 +71,32 @@ describe('RetryTracker', () => {
         expect(tracker.canRestart()).toBe(true)
     })
 
+    it('hasBudget reports whether a restart would be allowed without consuming a slot', () => {
+        const tracker = new RetryTracker(2, 30_000)
+
+        expect(tracker.hasBudget()).toBe(true)
+        expect(tracker.hasBudget()).toBe(true)
+        expect(tracker.restartCount).toBe(0)
+
+        tracker.canRestart()
+        expect(tracker.hasBudget()).toBe(true)
+        tracker.canRestart()
+        expect(tracker.hasBudget()).toBe(false)
+        expect(tracker.restartCount).toBe(2)
+    })
+
+    it('hasBudget becomes true again once the window slides past the oldest restart', () => {
+        vi.useFakeTimers()
+        const tracker = new RetryTracker(1, 10_000)
+        tracker.canRestart()
+        expect(tracker.hasBudget()).toBe(false)
+
+        vi.advanceTimersByTime(10_001)
+
+        expect(tracker.hasBudget()).toBe(true)
+        expect(tracker.canRestart()).toBe(true)
+    })
+
     it('uses custom maxRestarts and windowMs', () => {
         const tracker = new RetryTracker(1, 5_000)
         expect(tracker.canRestart()).toBe(true)
