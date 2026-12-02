@@ -187,16 +187,21 @@ describe('fallback scans and gitignored paths', () => {
             write('日本語/手書き.ts')
             write(`my sources/kept ${composed}.ts`)
             const readdirSpy = vi.spyOn(fs, 'readdirSync')
+            // git on macOS precomposes names, so the decomposed directory matches the
+            // composed pattern. Elsewhere the two are different names to git: it does not
+            // ignore the decomposed directory, and neither does the scan.
+            const decomposedDirectoryIgnored = process.platform === 'darwin'
 
             expect((await listed()).map((file) => file.normalize('NFC'))).toEqual([
                 `my sources/kept ${composed}.ts`,
                 'src/App.vue',
                 'src/main.ts',
+                ...(decomposedDirectoryIgnored ? [] : [`${composed} tmp/bundle.js`]),
                 '日本語/手書き.ts'
             ])
 
             const directoriesRead = readdirSpy.mock.calls.map((call) => path.relative(workDir, String(call[0])).normalize('NFC'))
-            expect(directoriesRead.sort()).toEqual(['', 'my sources', 'src', '日本語'])
+            expect(directoriesRead.sort()).toEqual(['', 'my sources', 'src', ...(decomposedDirectoryIgnored ? [] : [`${composed} tmp`]), '日本語'])
         })
 
         it('skips what git ignores below a workspace root that is a subdirectory of the work tree', async () => {
