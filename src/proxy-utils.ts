@@ -61,7 +61,14 @@ function tsserverLogLevel(): string {
     return requested
 }
 
-export function buildVtslsSettings(vueTypescriptPluginLocation: string) {
+/**
+ * `workspaceTsdk` pins the TypeScript vtsls runs (`typescript.tsdk`, which it reads as a
+ * workspace setting and prefers over node_modules in its workspace folders). It is set
+ * only when the proxy widened the workspace root: the nearest node_modules/typescript from
+ * the client's own root up to the widened one (see nearestWorkspaceTsdk in
+ * helpers/workspace-root.ts).
+ */
+export function buildVtslsSettings(vueTypescriptPluginLocation: string, workspaceTsdk: string | null = null) {
     const proxyTsdk = resolveProxyTsdk()
     return {
         vtsls: {
@@ -81,6 +88,7 @@ export function buildVtslsSettings(vueTypescriptPluginLocation: string) {
             }
         },
         typescript: {
+            ...(workspaceTsdk === null ? {} : { tsdk: workspaceTsdk }),
             tsserver: {
                 maxTsServerMemory: 8192,
                 log: tsserverLogLevel()
@@ -95,7 +103,7 @@ export function buildVueLsSettings() {
     }
 }
 
-export function buildVtslsInitParams(params: InitializeParams, pluginLocation: string) {
+export function buildVtslsInitParams(params: InitializeParams, pluginLocation: string, workspaceTsdk: string | null = null) {
     return {
         rootUri: params.rootUri,
         workspaceFolders: params.workspaceFolders,
@@ -107,7 +115,7 @@ export function buildVtslsInitParams(params: InitializeParams, pluginLocation: s
             }
         },
         initializationOptions: {
-            settings: buildVtslsSettings(pluginLocation)
+            settings: buildVtslsSettings(pluginLocation, workspaceTsdk)
         }
     }
 }

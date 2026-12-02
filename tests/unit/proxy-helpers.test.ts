@@ -8,7 +8,8 @@ import {
     normalizeVueImportPosition,
     findImportAtPosition,
     normalizeImportPosition,
-    findImportByLocalName
+    findImportByLocalName,
+    isInImportOrExportDeclaration
 } from '@src/helpers/imports.js'
 import { createDefinitionProbe, isInternalProbeUri } from '@src/helpers/probes.js'
 import { findReferenceTargetAtPosition, collectIdentifierReferencesInDocument, getIdentifierIndex, sweepIdentifierIndexCache } from '@src/helpers/references.js'
@@ -747,5 +748,60 @@ describe('findScriptSymbolByName', () => {
                 end: { line: 1, character: 23 }
             }
         })
+    })
+})
+
+describe('isInImportOrExportDeclaration', () => {
+    const at = (text: string, needle: string, occurrence = 1) => {
+        let index = -1
+        for (let i = 0; i < occurrence; i++) index = text.indexOf(needle, index + 1)
+        const before = text.slice(0, index).split('\n')
+        return { line: before.length - 1, character: before[before.length - 1]!.length }
+    }
+
+    it('is true in import, import-equals and re-export declarations', () => {
+        const text =
+            "import { useFocus } from './focus'\nimport legacy = require('./legacy')\nexport { useFocus as focus } from './focus'\nexport { useFocus }\n"
+
+        expect(isInImportOrExportDeclaration(text, at(text, 'useFocus'), 'file')).toBe(true)
+        expect(isInImportOrExportDeclaration(text, at(text, 'legacy'), 'file')).toBe(true)
+        expect(isInImportOrExportDeclaration(text, at(text, 'useFocus', 2), 'file')).toBe(true)
+        expect(isInImportOrExportDeclaration(text, at(text, 'useFocus', 3), 'file')).toBe(true)
+    })
+
+    it('is false for a call, even a call inside an exported function', () => {
+        const text = "import { useFocus } from './focus'\nuseFocus()\nexport function run() {\n    useFocus()\n}\n"
+
+        expect(isInImportOrExportDeclaration(text, at(text, 'useFocus', 2), 'file')).toBe(false)
+        expect(isInImportOrExportDeclaration(text, at(text, 'useFocus', 3), 'file')).toBe(false)
+    })
+
+    it('counts the identifier of `export default x` and `export = x`, not calls inside a default export', () => {
+        const named = "import { useFocus } from './focus'\nexport default useFocus\n"
+        const assigned = "import { useFocus } from './focus'\nexport = useFocus\n"
+        const component = "import { useFocus } from './focus'\nexport default defineComponent({\n    setup() {\n        useFocus()\n    }\n})\n"
+
+        expect(isInImportOrExportDeclaration(named, at(named, 'useFocus', 2), 'file')).toBe(true)
+        expect(isInImportOrExportDeclaration(assigned, at(assigned, 'useFocus', 2), 'file')).toBe(true)
+        expect(isInImportOrExportDeclaration(component, at(component, 'useFocus', 2), 'file')).toBe(false)
+    })
+
+    it('checks every script block of a .vue file', () => {
+        const text =
+            '<script lang="ts">\nimport { useFocus } from \'./focus\'\nexport default { methods: { go() { useFocus() } } }\n</script>\n\n<script setup lang="ts">\nimport { useOther } from \'./other\'\nuseOther()\n</script>\n'
+
+        expect(isInImportOrExportDeclaration(text, at(text, 'useFocus'), 'vue')).toBe(true)
+        expect(isInImportOrExportDeclaration(text, at(text, 'useFocus', 2), 'vue')).toBe(false)
+        expect(isInImportOrExportDeclaration(text, at(text, 'useOther'), 'vue')).toBe(true)
+        expect(isInImportOrExportDeclaration(text, at(text, 'useOther', 2), 'vue')).toBe(false)
+    })
+
+    it('looks only in the script block of a .vue file', () => {
+        const text =
+            '<template>\n  <button @click="useFocus()">import</button>\n</template>\n\n<script setup lang="ts">\nimport { useFocus } from \'./focus\'\nuseFocus()\n</script>\n'
+
+        expect(isInImportOrExportDeclaration(text, at(text, 'useFocus'), 'vue')).toBe(false)
+        expect(isInImportOrExportDeclaration(text, at(text, 'useFocus', 2), 'vue')).toBe(true)
+        expect(isInImportOrExportDeclaration(text, at(text, 'useFocus', 3), 'vue')).toBe(false)
     })
 })

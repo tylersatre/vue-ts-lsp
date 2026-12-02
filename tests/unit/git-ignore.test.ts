@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import {
+    findGitWorkTreeRoot,
     GIT_IGNORED_PATHS_MAX_OUTPUT_BYTES,
     GIT_IGNORED_PATHS_TIMEOUT_MS,
     gitIgnoreKey,
@@ -211,5 +212,71 @@ describe('listGitIgnoredPaths', () => {
         stubGitExecutable(path.join(workDir, '.fake-bin'), 'echo "fatal: index file corrupt" >&2\necho "second line" >&2\nexit 128')
 
         expect(expectReason(listGitIgnoredPaths(workDir))).toBe('git exit=128 fatal: index file corrupt')
+    })
+})
+
+describe('findGitWorkTreeRoot', () => {
+    let baseDir: string
+    let gitConfig: GitConfigIsolation
+
+    beforeEach(() => {
+        gitConfig = isolateGitConfig()
+        baseDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vue-ts-lsp-work-tree-root-')))
+    })
+
+    afterEach(() => {
+        vi.unstubAllEnvs()
+        gitConfig.remove()
+        fs.rmSync(baseDir, { recursive: true, force: true })
+    })
+
+    it('returns the top of the work tree for a directory below it', () => {
+        const top = path.join(baseDir, 'repo')
+        writeWorkspaceFile(top, 'packages/app/src/main.ts', '')
+        initGitRepository(top)
+
+        expect(findGitWorkTreeRoot(path.join(top, 'packages', 'app', 'src'))).toBe(top)
+    })
+
+    it('returns the directory itself at the top', () => {
+        const top = path.join(baseDir, 'repo')
+        fs.mkdirSync(top)
+        initGitRepository(top)
+
+        expect(findGitWorkTreeRoot(top)).toBe(top)
+    })
+
+    it('returns null outside a work tree and for a missing directory', () => {
+        // GIT_CEILING_DIRECTORIES keeps git from finding a repository above the temp directory.
+        vi.stubEnv('GIT_CEILING_DIRECTORIES', baseDir)
+        const plain = path.join(baseDir, 'plain')
+        fs.mkdirSync(plain)
+
+        expect(findGitWorkTreeRoot(plain)).toBeNull()
+        expect(findGitWorkTreeRoot(path.join(baseDir, 'missing'))).toBeNull()
+    })
+
+    it('returns null inside the .git directory', () => {
+        const top = path.join(baseDir, 'repo')
+        fs.mkdirSync(top)
+        initGitRepository(top)
+
+        expect(findGitWorkTreeRoot(path.join(top, '.git'))).toBeNull()
+    })
+
+    posix('keeps the spelling of a path reached through a symlink', () => {
+        const top = path.join(baseDir, 'repo')
+        writeWorkspaceFile(top, 'src/main.ts', '')
+        initGitRepository(top)
+        const link = path.join(baseDir, 'link')
+        fs.symlinkSync(top, link)
+
+        expect(findGitWorkTreeRoot(path.join(link, 'src'))).toBe(link)
+    })
+
+    posix('returns null when git fails', () => {
+        stubGitExecutable(path.join(baseDir, '.fake-bin'), 'exit 128')
+
+        expect(findGitWorkTreeRoot(baseDir)).toBeNull()
     })
 })

@@ -3,7 +3,7 @@ import type { Position } from 'vscode-languageserver-protocol'
 
 import type { VueImportTarget, ResolvedVueImportTarget } from './types.js'
 import { lineCharToOffset, offsetToPosition, distanceToRange } from './position-utils.js'
-import { findScriptBlockAtOffset, findFirstScriptBlock, findNodeAtOffset, getModuleSpecifier } from './ast-utils.js'
+import { findScriptBlockAtOffset, findFirstScriptBlock, findScriptBlocks, findNodeAtOffset, getModuleSpecifier, unwrapExpression } from './ast-utils.js'
 
 interface ImportCandidate {
     target: VueImportTarget
@@ -307,4 +307,51 @@ function resolvedCandidateToTarget(candidate: ImportCandidate, contentStart: num
         ...candidate.target,
         selectionPosition: offsetToPosition(text, contentStart + candidate.selectionOffset)
     }
+}
+
+/**
+ * A test for whether a position names a symbol without calling it: it lies inside an import
+ * or re-export declaration (`import … from`, `import x = require(…)`, `export … from`,
+ * `export { … }`) or is the identifier of `export default x` / `export = x` (an expression
+ * there, such as `defineComponent({ setup() { … } })`, can hold real calls). The text is
+ * parsed once, so one test serves every reference in a file. `mode` 'vue' parses each
+ * `<script>` block; a position outside them (the template) is never in a declaration.
+ */
+export function createImportExportPositionTest(text: string, mode: 'vue' | 'file'): (position: Position) => boolean {
+    const spans: Array<[number, number]> = []
+    const targets = mode === 'vue' ? findScriptBlocks(text) : [{ content: text, contentStart: 0 }]
+    for (const target of targets) {
+        const sourceFile = ts.createSourceFile('component.ts', target.content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+        for (const statement of sourceFile.statements) {
+            if (ts.isImportDeclaration(statement) || ts.isImportEqualsDeclaration(statement) || ts.isExportDeclaration(statement)) {
+                spans.push([target.contentStart + statement.getStart(sourceFile), target.contentStart + statement.getEnd()])
+            } else if (ts.isExportAssignment(statement)) {
+                const expression = unwrapExpression(statement.expression)
+                if (ts.isIdentifier(expression)) {
+                    spans.push([target.contentStart + expression.getStart(sourceFile), target.contentStart + expression.getEnd()])
+                }
+            }
+        }
+    }
+
+    if (spans.length === 0) {
+        return () => false
+    }
+    const lineStarts = [0]
+    for (let index = text.indexOf('\n'); index >= 0; index = text.indexOf('\n', index + 1)) {
+        lineStarts.push(index + 1)
+    }
+    return (position) => {
+        const lineStart = lineStarts[position.line]
+        if (lineStart === undefined) {
+            return false
+        }
+        const offset = lineStart + position.character
+        return spans.some(([start, end]) => offset >= start && offset < end)
+    }
+}
+
+/** One-off form of createImportExportPositionTest. */
+export function isInImportOrExportDeclaration(text: string, position: Position, mode: 'vue' | 'file'): boolean {
+    return createImportExportPositionTest(text, mode)(position)
 }

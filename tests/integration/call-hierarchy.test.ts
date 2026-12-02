@@ -879,3 +879,255 @@ const { buildSummary } = useSummaryBuilder()
         })
     })
 })
+
+// Reported against a real project: incomingCalls for a composable returned each caller
+// vtsls had already found a second time (under the .vue "script setup" symbol or a
+// file-level item) and listed import lines as calls.
+describe('incoming calls merged with what vtsls found', () => {
+    let tempWorkspace: string
+
+    beforeEach(() => {
+        vi.clearAllMocks()
+        tempWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-ts-lsp-incoming-merge-'))
+    })
+
+    afterEach(() => {
+        fs.rmSync(tempWorkspace, { recursive: true, force: true })
+    })
+
+    function write(relativePath: string, text: string): { uri: string; text: string } {
+        const filePath = path.join(tempWorkspace, relativePath)
+        fs.mkdirSync(path.dirname(filePath), { recursive: true })
+        fs.writeFileSync(filePath, text)
+        return { uri: pathToFileURL(filePath).href, text }
+    }
+
+    function rangeOf(text: string, needle: string, occurrence = 1, offsetInNeedle = 0, length = 'useFocus'.length) {
+        let index = -1
+        for (let i = 0; i < occurrence; i++) {
+            index = text.indexOf(needle, index + 1)
+        }
+        expect(index).toBeGreaterThanOrEqual(0)
+        const start = index + offsetInNeedle
+        const before = text.slice(0, start).split('\n')
+        const line = before.length - 1
+        const character = before[before.length - 1]!.length
+        return { start: { line, character }, end: { line, character: character + length } }
+    }
+
+    it('adds only callers vtsls missed, and never import or export lines', async () => {
+        const focus = write('composables/useFocus.ts', 'export function useFocus(): void {}\n')
+        const modal = write(
+            'components/Modal.vue',
+            '<template>\n  <div />\n</template>\n\n<script setup lang="ts">\nimport { useFocus } from \'../composables/useFocus\'\nuseFocus()\n</script>\n'
+        )
+        const panel = write(
+            'components/Panel.vue',
+            '<template>\n  <button @click="useFocus()">Focus</button>\n</template>\n\n<script setup lang="ts">\nimport { useFocus } from \'../composables/useFocus\'\n</script>\n'
+        )
+        const spec = write('tests/useFocus.test.ts', "import { useFocus } from '../composables/useFocus'\nconst setup = () => {\n    useFocus()\n}\n")
+        const barrel = write('composables/index.ts', "export { useFocus } from './useFocus'\n")
+
+        const modalCall = rangeOf(modal.text, 'useFocus()')
+        const specCall = rangeOf(spec.text, 'useFocus()')
+        const panelCall = rangeOf(panel.text, 'useFocus()')
+        const references = [
+            { uri: modal.uri, range: rangeOf(modal.text, '{ useFocus }', 1, 2) },
+            { uri: modal.uri, range: modalCall },
+            { uri: panel.uri, range: rangeOf(panel.text, '{ useFocus }', 1, 2) },
+            { uri: panel.uri, range: panelCall },
+            { uri: spec.uri, range: rangeOf(spec.text, '{ useFocus }', 1, 2) },
+            { uri: spec.uri, range: specCall },
+            { uri: barrel.uri, range: rangeOf(barrel.text, '{ useFocus }', 1, 2) }
+        ]
+        const fileItem = (uri: string, name: string) => ({
+            uri,
+            name,
+            kind: 2,
+            range: { start: { line: 0, character: 0 }, end: { line: 8, character: 0 } },
+            selectionRange: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }
+        })
+        const vtslsIncoming = [
+            { from: fileItem(modal.uri, 'Modal.vue'), fromRanges: [modalCall] },
+            {
+                from: {
+                    uri: spec.uri,
+                    name: 'setup',
+                    kind: 12,
+                    range: { start: { line: 1, character: 6 }, end: { line: 3, character: 1 } },
+                    selectionRange: { start: { line: 1, character: 6 }, end: { line: 1, character: 11 } }
+                },
+                fromRanges: [specCall]
+            }
+        ]
+
+        const upstream = createMockConnection()
+        const vtsls = createMockConnection()
+        const vueLs = createMockConnection()
+        setupProxy(upstream as unknown as MessageConnection, vtsls as unknown as MessageConnection, vueLs as unknown as MessageConnection)
+        await upstream.triggerRequest('initialize', {
+            rootUri: pathToFileURL(tempWorkspace).href,
+            workspaceFolders: [{ uri: pathToFileURL(tempWorkspace).href, name: 'workspace' }],
+            capabilities: {}
+        })
+        upstream.triggerNotification('textDocument/didOpen', { textDocument: { uri: focus.uri, languageId: 'typescript', version: 1, text: focus.text } })
+
+        vtsls.sendRequest.mockImplementation(async (method: string) => {
+            if (method === 'callHierarchy/incomingCalls') return structuredClone(vtslsIncoming)
+            if (method === 'textDocument/references') return references
+            if (method === 'textDocument/documentSymbol') return []
+            return { capabilities: {} }
+        })
+        vueLs.sendRequest.mockImplementation(async (method: string, params: { textDocument?: { uri?: string } }) => {
+            if (method === 'textDocument/documentSymbol') {
+                const uri = params?.textDocument?.uri
+                const template = {
+                    name: 'template',
+                    kind: 2,
+                    range: { start: { line: 0, character: 0 }, end: { line: 2, character: 11 } },
+                    selectionRange: { start: { line: 0, character: 0 }, end: { line: 0, character: 8 } },
+                    children:
+                        uri === panel.uri
+                            ? [
+                                  {
+                                      name: 'button',
+                                      kind: 8,
+                                      range: { start: { line: 1, character: 2 }, end: { line: 1, character: 44 } },
+                                      selectionRange: { start: { line: 1, character: 3 }, end: { line: 1, character: 9 } }
+                                  }
+                              ]
+                            : []
+                }
+                const scriptSetup = {
+                    name: 'script setup',
+                    kind: 2,
+                    range: { start: { line: 4, character: 0 }, end: { line: 7, character: 9 } },
+                    selectionRange: { start: { line: 4, character: 0 }, end: { line: 4, character: 7 } }
+                }
+                return [template, scriptSetup]
+            }
+            return { capabilities: {} }
+        })
+
+        const result = (await upstream.triggerRequest('callHierarchy/incomingCalls', {
+            item: {
+                uri: focus.uri,
+                name: 'useFocus',
+                kind: 12,
+                range: { start: { line: 0, character: 0 }, end: { line: 0, character: 35 } },
+                selectionRange: { start: { line: 0, character: 16 }, end: { line: 0, character: 24 } }
+            }
+        })) as Array<{ from: { uri: string; name: string }; fromRanges: unknown[] }>
+
+        expect(result).toEqual([...vtslsIncoming, { from: expect.objectContaining({ uri: panel.uri, name: 'button' }), fromRanges: [panelCall] }])
+    })
+
+    async function incomingFor(
+        callee: { uri: string; text: string },
+        vtslsIncoming: unknown[],
+        references: Array<{ uri: string; range: unknown }>
+    ): Promise<unknown> {
+        const upstream = createMockConnection()
+        const vtsls = createMockConnection()
+        const vueLs = createMockConnection()
+        setupProxy(upstream as unknown as MessageConnection, vtsls as unknown as MessageConnection, vueLs as unknown as MessageConnection)
+        await upstream.triggerRequest('initialize', {
+            rootUri: pathToFileURL(tempWorkspace).href,
+            workspaceFolders: [{ uri: pathToFileURL(tempWorkspace).href, name: 'workspace' }],
+            capabilities: {}
+        })
+        upstream.triggerNotification('textDocument/didOpen', { textDocument: { uri: callee.uri, languageId: 'typescript', version: 1, text: callee.text } })
+        vtsls.sendRequest.mockImplementation(async (method: string) => {
+            if (method === 'callHierarchy/incomingCalls') return structuredClone(vtslsIncoming)
+            if (method === 'textDocument/references') return references
+            if (method === 'textDocument/documentSymbol') return []
+            return { capabilities: {} }
+        })
+        return upstream.triggerRequest('callHierarchy/incomingCalls', {
+            item: {
+                uri: callee.uri,
+                name: 'save',
+                kind: 6,
+                range: { start: { line: 1, character: 4 }, end: { line: 1, character: 14 } },
+                selectionRange: { start: { line: 1, character: 4 }, end: { line: 1, character: 8 } }
+            }
+        })
+    }
+
+    const runCaller = (uri: string, fromRanges: unknown[]) => ({
+        from: {
+            uri,
+            name: 'run',
+            kind: 12,
+            range: { start: { line: 1, character: 0 }, end: { line: 3, character: 1 } },
+            selectionRange: { start: { line: 1, character: 9 }, end: { line: 1, character: 12 } }
+        },
+        fromRanges
+    })
+
+    // tsserver records a member call's range as the whole callee expression, `store.save`,
+    // while the reference covers `save` only.
+    it('treats a reference inside a wider member-call range from vtsls as that call', async () => {
+        const store = write('stores/user.ts', 'export const store = {\n    save() {}\n}\n')
+        const caller = write('components/run.ts', "import { store } from '../stores/user'\nexport function run() {\n    store.save()\n}\n")
+        const memberCall = rangeOf(caller.text, 'store.save', 1, 0, 'store.save'.length)
+        const reference = rangeOf(caller.text, 'save()', 1, 0, 'save'.length)
+        const vtslsIncoming = [runCaller(caller.uri, [memberCall])]
+
+        const result = await incomingFor(store, vtslsIncoming, [{ uri: caller.uri, range: reference }])
+
+        expect(result).toEqual(vtslsIncoming)
+    })
+
+    it('matches a call vtsls reported under another spelling of the same file URI', async () => {
+        const store = write('stores/user.ts', 'export const store = {\n    save() {}\n}\n')
+        const caller = write('components/run_store.ts', "import { store } from '../stores/user'\nexport function run() {\n    store.save()\n}\n")
+        const call = rangeOf(caller.text, 'save()', 1, 0, 'save'.length)
+        const vtslsIncoming = [runCaller(caller.uri.replace('run_store.ts', 'run%5Fstore.ts'), [call])]
+
+        const result = await incomingFor(store, vtslsIncoming, [{ uri: caller.uri, range: call }])
+
+        expect(result).toEqual(vtslsIncoming)
+    })
+
+    it('still drops import lines when vtsls finds no callers', async () => {
+        const focus = write('composables/useFocus.ts', 'export function useFocus(): void {}\n')
+        const spec = write('tests/useFocus.test.ts', "import { useFocus } from '../composables/useFocus'\nuseFocus()\n")
+        const specImport = rangeOf(spec.text, '{ useFocus }', 1, 2)
+        const specCall = rangeOf(spec.text, 'useFocus()')
+
+        const upstream = createMockConnection()
+        const vtsls = createMockConnection()
+        const vueLs = createMockConnection()
+        setupProxy(upstream as unknown as MessageConnection, vtsls as unknown as MessageConnection, vueLs as unknown as MessageConnection)
+        await upstream.triggerRequest('initialize', {
+            rootUri: pathToFileURL(tempWorkspace).href,
+            workspaceFolders: [{ uri: pathToFileURL(tempWorkspace).href, name: 'workspace' }],
+            capabilities: {}
+        })
+        upstream.triggerNotification('textDocument/didOpen', { textDocument: { uri: focus.uri, languageId: 'typescript', version: 1, text: focus.text } })
+        vtsls.sendRequest.mockImplementation(async (method: string) => {
+            if (method === 'callHierarchy/incomingCalls') return []
+            if (method === 'textDocument/references') {
+                return [
+                    { uri: spec.uri, range: specImport },
+                    { uri: spec.uri, range: specCall }
+                ]
+            }
+            if (method === 'textDocument/documentSymbol') return []
+            return { capabilities: {} }
+        })
+
+        const result = (await upstream.triggerRequest('callHierarchy/incomingCalls', {
+            item: {
+                uri: focus.uri,
+                name: 'useFocus',
+                kind: 12,
+                range: { start: { line: 0, character: 0 }, end: { line: 0, character: 35 } },
+                selectionRange: { start: { line: 0, character: 16 }, end: { line: 0, character: 24 } }
+            }
+        })) as Array<{ fromRanges: unknown[] }>
+
+        expect(result.flatMap((call) => call.fromRanges)).toEqual([specCall])
+    })
+})

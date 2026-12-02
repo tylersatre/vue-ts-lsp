@@ -1,4 +1,6 @@
 import childProcess from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
 
 /**
  * The paths git ignores below a directory, relative to it and `/`-separated. A directory
@@ -59,6 +61,17 @@ export function parseGitIgnoredPaths(output: string): GitIgnoredPaths | null {
     return { directories, files }
 }
 
+/** The environment for a read-only git query about the repository containing its cwd. */
+function gitQueryEnv(): NodeJS.ProcessEnv {
+    // A read-only query: do not take the locks `git status` and the like wait on.
+    const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: '0' }
+    // Inherited from a git hook or wrapper, these would point git at another repository.
+    delete env.GIT_DIR
+    delete env.GIT_WORK_TREE
+    delete env.GIT_INDEX_FILE
+    return env
+}
+
 function firstLine(text: string): string {
     return (text.trim().split('\n', 1)[0] ?? '').slice(0, 200)
 }
@@ -83,18 +96,11 @@ function describeSpawnError(error: Error, timeoutMs: number, maxOutputBytes: num
 export function listGitIgnoredPaths(rootPath: string, options: { timeoutMs?: number; maxOutputBytes?: number } = {}): GitIgnoredPathsResult {
     const timeoutMs = options.timeoutMs ?? GIT_IGNORED_PATHS_TIMEOUT_MS
     const maxOutputBytes = options.maxOutputBytes ?? GIT_IGNORED_PATHS_MAX_OUTPUT_BYTES
-    // A read-only query: do not take the locks `git status` and the like wait on.
-    const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: '0' }
-    // Inherited from a git hook or wrapper, these would point git at another repository.
-    delete env.GIT_DIR
-    delete env.GIT_WORK_TREE
-    delete env.GIT_INDEX_FILE
-
     let result: childProcess.SpawnSyncReturns<string>
     try {
         result = childProcess.spawnSync('git', GIT_IGNORED_PATHS_ARGS, {
             cwd: rootPath,
-            env,
+            env: gitQueryEnv(),
             // Piped, never inherited: the proxy's stdout is the JSON-RPC transport.
             stdio: ['ignore', 'pipe', 'pipe'],
             encoding: 'utf8',
@@ -121,4 +127,50 @@ export function listGitIgnoredPaths(rootPath: string, options: { timeoutMs?: num
         return { ok: false, reason: 'the workspace root is itself ignored by git' }
     }
     return { ok: true, paths }
+}
+
+export const GIT_WORK_TREE_ROOT_TIMEOUT_MS = 2_000
+
+/**
+ * The top directory of the git work tree containing `dirPath` (a linked worktree or a
+ * submodule is its own work tree), or null when `dirPath` is not in one, is inside a
+ * `.git` directory, or git cannot answer within the timeout. Blocks until git answers.
+ *
+ * git reports its top with symlinks resolved (`/private/tmp/…` on macOS for `/tmp/…`).
+ * When climbing `dirPath` itself reaches the same directory, that spelling is returned
+ * instead, so it still prefixes the paths and URIs the client sends.
+ */
+export function findGitWorkTreeRoot(dirPath: string, options: { timeoutMs?: number } = {}): string | null {
+    let result: childProcess.SpawnSyncReturns<string>
+    try {
+        result = childProcess.spawnSync('git', ['rev-parse', '--show-toplevel', '--show-cdup'], {
+            cwd: dirPath,
+            env: gitQueryEnv(),
+            // Piped, never inherited: the proxy's stdout is the JSON-RPC transport.
+            stdio: ['ignore', 'pipe', 'pipe'],
+            encoding: 'utf8',
+            timeout: options.timeoutMs ?? GIT_WORK_TREE_ROOT_TIMEOUT_MS,
+            killSignal: 'SIGKILL',
+            windowsHide: true
+        })
+    } catch {
+        return null
+    }
+    if (result.error !== undefined || result.status !== 0) {
+        return null
+    }
+
+    const [toplevel = '', cdup = ''] = (result.stdout ?? '').split('\n')
+    if (toplevel.length === 0 || !path.isAbsolute(toplevel)) {
+        return null
+    }
+    const climbed = path.resolve(dirPath, cdup)
+    try {
+        if (fs.realpathSync(climbed) === fs.realpathSync(toplevel)) {
+            return climbed
+        }
+    } catch {
+        // Fall back to git's own spelling.
+    }
+    return path.resolve(toplevel)
 }

@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import ts from 'typescript'
@@ -6,10 +7,11 @@ import type { InitializeParams } from 'vscode-languageserver-protocol'
 import type { ProxyContext } from './proxy-context.js'
 import type { PathAliasConfig } from './proxy-types.js'
 import { GIT_IGNORE_RETRY_INTERVAL_MS, MAX_FALLBACK_SCAN_FILE_BYTES, WORKSPACE_SCAN_CACHE_TTL_MS, WORKSPACE_SCAN_SLICE_MS } from './proxy-types.js'
-import { uriToFilePath } from './proxy-utils.js'
+import { resolveProxyTsdk, uriToFilePath } from './proxy-utils.js'
 import { deleteIdentifierIndexEntry, sweepIdentifierIndexCache } from './helpers/references.js'
 import { loadWorkspaceConfig } from './config.js'
-import { gitIgnoreKey, listGitIgnoredPaths, type GitIgnoredPaths } from './git-ignore.js'
+import { findGitWorkTreeRoot, gitIgnoreKey, listGitIgnoredPaths, type GitIgnoredPaths } from './git-ignore.js'
+import { widenWorkspaceRoots, type WidenedWorkspaceRoots } from './helpers/workspace-root.js'
 import { normalizeUriIdentity } from './helpers/uri.js'
 import { RequestDeadlineExceededError, type RequestDeadline } from './helpers/request-deadline.js'
 import * as logger from './logger.js'
@@ -110,6 +112,48 @@ export function getWorkspaceRootPathFromInitParams(params: InitializeParams | nu
     return rootUri === null ? null : uriToFilePath(rootUri)
 }
 
+function typescriptLibIn(dirPath: string): { lib: string; hasTsserver: boolean } | null {
+    const lib = path.join(dirPath, 'node_modules', 'typescript', 'lib')
+    try {
+        if (!fs.statSync(path.join(dirPath, 'node_modules', 'typescript')).isDirectory()) {
+            return null
+        }
+    } catch {
+        return null
+    }
+    return { lib, hasTsserver: fs.existsSync(path.join(lib, 'tsserver.js')) }
+}
+
+function realpathOrSelf(filePath: string): string {
+    try {
+        return fs.realpathSync(filePath)
+    } catch {
+        return path.resolve(filePath)
+    }
+}
+
+/**
+ * The client's `initialize` params with each workspace root widened to the top of its git
+ * work tree (see helpers/workspace-root.ts for why). Every later use of the workspace root,
+ * the children's included, goes through the result.
+ */
+
+export function widenInitParamsToGitWorkTree(params: InitializeParams): WidenedWorkspaceRoots {
+    const home = os.homedir()
+    const realHome = realpathOrSelf(home)
+    return widenWorkspaceRoots(params, {
+        // The home directory is refused however either side is spelled: HOME is often a
+        // symlinked spelling (/home -> /var/home) of the directory git reports.
+        findWorkTreeRoot: (dirPath) => {
+            const top = findGitWorkTreeRoot(dirPath)
+            return top !== null && realpathOrSelf(top) === realHome ? null : top
+        },
+        refusedRoots: [home],
+        typescriptLibIn,
+        proxyTsdk: resolveProxyTsdk()
+    })
+}
+
 export function getWorkspaceRootPath(ctx: ProxyContext): string | null {
     return getWorkspaceRootPathFromInitParams(ctx.savedInitParams)
 }
@@ -128,7 +172,34 @@ export function isIgnoredWorkspaceDirectory(ctx: ProxyContext, rootPath: string,
     return ctx.workspaceConfig.ignoreDirectories.includes(normalizedRelativePath)
 }
 
-export function applyWorkspaceConfigFromInitParams(ctx: ProxyContext, params: InitializeParams): void {
+/**
+ * The directory whose `.claude/vue-ts-lsp.json` applies: the nearest one that has the file,
+ * from the client's own root up to the (possibly widened) workspace root; the workspace
+ * root when none has it.
+ */
+function workspaceConfigDirectory(workspaceRootPath: string, clientRootPath: string | null): string {
+    if (clientRootPath === null || !isSameOrInside(workspaceRootPath, clientRootPath)) {
+        return workspaceRootPath
+    }
+    let dir = clientRootPath
+    for (;;) {
+        if (fs.existsSync(path.join(dir, '.claude', 'vue-ts-lsp.json')) || path.resolve(dir) === path.resolve(workspaceRootPath)) {
+            return dir
+        }
+        const parent = path.dirname(dir)
+        if (parent === dir) {
+            return workspaceRootPath
+        }
+        dir = parent
+    }
+}
+
+/**
+ * Loads `.claude/vue-ts-lsp.json` (see workspaceConfigDirectory). `clientRootPath` is the
+ * root the client sent, before widening. `ignoreDirectories` entries are relative to the
+ * directory holding `.claude`; they are stored relative to the workspace root the scans use.
+ */
+export function applyWorkspaceConfigFromInitParams(ctx: ProxyContext, params: InitializeParams, clientRootPath: string | null = null): void {
     const workspaceRootPath = getWorkspaceRootPathFromInitParams(params)
     ctx.workspaceConfig = { ignoreDirectories: [], logLevel: null }
     // Config affects what the scans see (ignoreDirectories, path aliases) — start fresh.
@@ -138,8 +209,11 @@ export function applyWorkspaceConfigFromInitParams(ctx: ProxyContext, params: In
         return
     }
 
-    const result = loadWorkspaceConfig(workspaceRootPath)
-    ctx.workspaceConfig = result.config
+    const configDirectory = workspaceConfigDirectory(workspaceRootPath, clientRootPath)
+    const result = loadWorkspaceConfig(configDirectory)
+    const prefix = path.relative(workspaceRootPath, configDirectory).replace(/\\/g, '/')
+    ctx.workspaceConfig =
+        prefix.length === 0 ? result.config : { ...result.config, ignoreDirectories: result.config.ignoreDirectories.map((entry) => `${prefix}/${entry}`) }
     for (const warning of result.warnings) {
         logger.warn('proxy', `workspace config ${warning}`)
     }
@@ -251,6 +325,34 @@ export function applyPathPattern(pattern: string, target: string, specifier: str
     return target.replace('*', middle)
 }
 
+/**
+ * The alias configs of the nearest directory with a tsconfig.json or jsconfig.json, from
+ * `fromDir` up to the workspace root, as tsserver picks a file's project — the root may be
+ * a git top above the project's own tsconfig.json (see widenInitParamsToGitWorkTree). A
+ * nearer config without aliases ends the search. A file outside the root uses the root's.
+ */
+function nearestPathAliasConfigs(ctx: ProxyContext, fromDir: string, rootPath: string): PathAliasConfig[] {
+    if (!isSameOrInside(rootPath, fromDir)) {
+        return loadPathAliasConfigs(ctx, rootPath)
+    }
+    let dir = fromDir
+    for (;;) {
+        if (path.resolve(dir) === path.resolve(rootPath) || fs.existsSync(path.join(dir, 'tsconfig.json')) || fs.existsSync(path.join(dir, 'jsconfig.json'))) {
+            return loadPathAliasConfigs(ctx, dir)
+        }
+        const parent = path.dirname(dir)
+        if (parent === dir) {
+            return loadPathAliasConfigs(ctx, rootPath)
+        }
+        dir = parent
+    }
+}
+
+function isSameOrInside(ancestor: string, dirPath: string): boolean {
+    const relative = path.relative(ancestor, dirPath)
+    return !relative.startsWith('..') && !path.isAbsolute(relative)
+}
+
 export function resolveWorkspaceModuleSpecifier(ctx: ProxyContext, requestUri: string, moduleSpecifier: string): string | null {
     const requestPath = uriToFilePath(requestUri)
     if (requestPath === null) {
@@ -270,7 +372,7 @@ export function resolveWorkspaceModuleSpecifier(ctx: ProxyContext, requestUri: s
         return null
     }
 
-    for (const config of loadPathAliasConfigs(ctx, workspaceRootPath)) {
+    for (const config of nearestPathAliasConfigs(ctx, path.dirname(requestPath), workspaceRootPath)) {
         for (const [pattern, targets] of Object.entries(config.paths)) {
             for (const target of targets) {
                 const mapped = applyPathPattern(pattern, target, moduleSpecifier)

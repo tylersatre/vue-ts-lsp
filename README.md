@@ -141,7 +141,7 @@ Go-to-definition on a symbol from `node_modules` returns a URI under `~/.cache/v
 
 ### TypeScript versions
 
-Which TypeScript analyzes your code depends on what the project has installed:
+Which TypeScript analyzes your code depends on what the project has installed. The project's `node_modules/typescript` is the one in the folder Claude Code runs in; when Claude Code runs in a subfolder of a git repository, it is the nearest one from that folder up to the top of the repository.
 
 | Project's `node_modules/typescript` | tsserver that runs           |
 | ----------------------------------- | ---------------------------- |
@@ -159,17 +159,21 @@ The proxy's own internal AST helpers (used by fallback scans) run on the same Ty
 
 ```bash
 vue-ts-lsp [--log-level=<error|warn|info|debug>]
+vue-ts-lsp --version
+vue-ts-lsp --help
 ```
 
-| Flag          | Description                                                   |
-| ------------- | ------------------------------------------------------------- |
-| `--log-level` | Logging verbosity: `error` (default), `warn`, `info`, `debug` |
+| Flag              | Description                                                      |
+| ----------------- | ---------------------------------------------------------------- |
+| `--log-level`     | Logging verbosity: `error` (default), `warn`, `info`, `debug`    |
+| `-v`, `--version` | Print the installed version and exit without starting the server |
+| `-h`, `--help`    | Print usage and exit without starting the server                 |
 
 All logging goes to stderr and to `~/.cache/vue-ts-lsp/vue-ts-lsp.log`. stdout is reserved for the JSON-RPC protocol: Claude Code kills a language server that writes anything else to it, so a stray stdout write inside the proxy process is diverted to stderr with a `[vue-ts-lsp]` prefix.
 
 ## Project config
 
-The proxy optionally reads project-local settings from `.claude/vue-ts-lsp.json` in the workspace root.
+The proxy optionally reads project-local settings from `.claude/vue-ts-lsp.json` in the workspace root. When Claude Code runs in a subfolder of a git repository, the proxy widens the workspace root to the top of the repository so TypeScript still finds the project's `tsconfig.json` (and its `paths` aliases) above the subfolder; the config file is then read from the nearest folder that has one, from the launch folder up to the repository top, and its `ignoreDirectories` stay relative to that folder.
 
 ```json
 {

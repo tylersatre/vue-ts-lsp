@@ -60,9 +60,9 @@ const VTSLS_SPEC: RecoverySpec = {
     },
     buildInitParams: (ctx) =>
         ctx.savedInitParams !== null && ctx.savedVueTypescriptPluginLocation !== null
-            ? buildVtslsInitParams(ctx.savedInitParams, ctx.savedVueTypescriptPluginLocation)
+            ? buildVtslsInitParams(ctx.savedInitParams, ctx.savedVueTypescriptPluginLocation, ctx.savedWorkspaceTsdk)
             : null,
-    buildSettings: (ctx) => buildVtslsSettings(ctx.savedVueTypescriptPluginLocation!),
+    buildSettings: (ctx) => buildVtslsSettings(ctx.savedVueTypescriptPluginLocation!, ctx.savedWorkspaceTsdk),
     replayFilter: () => true
 }
 

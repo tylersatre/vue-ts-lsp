@@ -23,8 +23,10 @@ const {
     applyPathPattern,
     resolveFileCandidate,
     loadPathAliasConfigs,
-    resolveWorkspaceModuleSpecifier
+    resolveWorkspaceModuleSpecifier,
+    widenInitParamsToGitWorkTree
 } = await import('@src/proxy-workspace.js')
+import { initGitRepository, isolateGitConfig, type GitConfigIsolation } from '../helpers/git-workspace.js'
 const { setupDocumentLifecycleHandlers } = await import('@src/proxy-handlers.js')
 
 type MockConnection = {
@@ -447,5 +449,155 @@ describe('path alias resolution', () => {
             const requestUri = pathToFileURL(path.join(workDir, 'main.ts')).href
             expect(resolveWorkspaceModuleSpecifier(ctx, requestUri, 'left-pad')).toBeNull()
         })
+
+        // A widened root (the git top) can sit above the project's own tsconfig.json.
+        it('reads aliases from the nearest tsconfig.json between the importing file and the root', () => {
+            const web = path.join(workDir, 'packages', 'web')
+            fs.mkdirSync(path.join(web, 'src', 'stores'), { recursive: true })
+            fs.writeFileSync(path.join(web, 'src', 'stores', 'ui.ts'), '')
+            fs.writeFileSync(path.join(web, 'tsconfig.json'), JSON.stringify({ compilerOptions: { paths: { 'Web/*': ['./src/*'] } } }))
+            fs.writeFileSync(path.join(workDir, 'tsconfig.json'), JSON.stringify({ references: [{ path: './packages/web' }] }))
+            const requestUri = pathToFileURL(path.join(web, 'src', 'components', 'Panel.vue')).href
+
+            expect(resolveWorkspaceModuleSpecifier(ctx, requestUri, 'Web/stores/ui')).toBe(path.join(web, 'src', 'stores', 'ui.ts'))
+        })
+
+        it('prefers the nearest alias config over the root one', () => {
+            const web = path.join(workDir, 'packages', 'web')
+            fs.mkdirSync(path.join(web, 'src'), { recursive: true })
+            fs.mkdirSync(path.join(workDir, 'shared'), { recursive: true })
+            fs.writeFileSync(path.join(web, 'src', 'util.ts'), '')
+            fs.writeFileSync(path.join(workDir, 'shared', 'util.ts'), '')
+            fs.writeFileSync(path.join(web, 'tsconfig.json'), JSON.stringify({ compilerOptions: { paths: { '@/*': ['./src/*'] } } }))
+            fs.writeFileSync(path.join(workDir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { paths: { '@/*': ['./shared/*'] } } }))
+
+            expect(resolveWorkspaceModuleSpecifier(ctx, pathToFileURL(path.join(web, 'src', 'main.ts')).href, '@/util')).toBe(path.join(web, 'src', 'util.ts'))
+            expect(resolveWorkspaceModuleSpecifier(ctx, pathToFileURL(path.join(workDir, 'main.ts')).href, '@/util')).toBe(
+                path.join(workDir, 'shared', 'util.ts')
+            )
+        })
+
+        it('stops at a nearer tsconfig.json without aliases, as tsserver does', () => {
+            const web = path.join(workDir, 'packages', 'web')
+            fs.mkdirSync(path.join(web, 'src'), { recursive: true })
+            fs.mkdirSync(path.join(workDir, 'shared'), { recursive: true })
+            fs.writeFileSync(path.join(workDir, 'shared', 'util.ts'), '')
+            fs.writeFileSync(path.join(web, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true } }))
+            fs.writeFileSync(path.join(workDir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { paths: { '@/*': ['./shared/*'] } } }))
+
+            expect(resolveWorkspaceModuleSpecifier(ctx, pathToFileURL(path.join(web, 'src', 'main.ts')).href, '@/util')).toBeNull()
+        })
+
+        it('uses the root aliases for a file outside the root', () => {
+            fs.mkdirSync(path.join(workDir, 'src'))
+            fs.writeFileSync(path.join(workDir, 'src', 'util.ts'), '')
+            fs.writeFileSync(path.join(workDir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { paths: { '@/*': ['./src/*'] } } }))
+            const outside = pathToFileURL(path.join(path.dirname(workDir), 'elsewhere', 'main.ts')).href
+
+            expect(resolveWorkspaceModuleSpecifier(ctx, outside, '@/util')).toBe(path.join(workDir, 'src', 'util.ts'))
+        })
+    })
+})
+
+describe('workspace config below a widened root', () => {
+    let workDir: string
+    let ctx: ProxyContext
+
+    beforeEach(() => {
+        workDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vue-ts-lsp-config-dir-')))
+        ctx = createProxyContext(
+            createMockConnection() as unknown as MessageConnection,
+            createMockConnection() as unknown as MessageConnection,
+            createMockConnection() as unknown as MessageConnection
+        )
+    })
+
+    afterEach(() => {
+        fs.rmSync(workDir, { recursive: true, force: true })
+    })
+
+    const rootParams = () => ({ processId: null, rootUri: pathToFileURL(workDir).href, capabilities: {} })
+
+    function writeConfig(dir: string, config: unknown): void {
+        fs.mkdirSync(path.join(dir, '.claude'), { recursive: true })
+        fs.writeFileSync(path.join(dir, '.claude', 'vue-ts-lsp.json'), JSON.stringify(config))
+    }
+
+    it("reads the config in the client's own root and keeps ignoreDirectories relative to it", () => {
+        const web = path.join(workDir, 'packages', 'web')
+        writeConfig(web, { ignoreDirectories: ['generated', 'public/build'] })
+        writeConfig(workDir, { ignoreDirectories: ['vendor'] })
+
+        applyWorkspaceConfigFromInitParams(ctx, rootParams(), web)
+
+        expect(ctx.workspaceConfig.ignoreDirectories).toEqual(['packages/web/generated', 'packages/web/public/build'])
+    })
+
+    it('falls back to the nearest parent up to the widened root', () => {
+        const sub = path.join(workDir, 'app', 'js')
+        fs.mkdirSync(sub, { recursive: true })
+        writeConfig(workDir, { ignoreDirectories: ['vendor'], logLevel: 'debug' })
+
+        applyWorkspaceConfigFromInitParams(ctx, rootParams(), sub)
+
+        expect(ctx.workspaceConfig).toEqual({ ignoreDirectories: ['vendor'], logLevel: 'debug' })
+    })
+
+    it('does not look above the workspace root', () => {
+        const root = path.join(workDir, 'repo')
+        const sub = path.join(root, 'src')
+        fs.mkdirSync(sub, { recursive: true })
+        writeConfig(workDir, { ignoreDirectories: ['vendor'] })
+
+        applyWorkspaceConfigFromInitParams(ctx, { processId: null, rootUri: pathToFileURL(root).href, capabilities: {} }, sub)
+
+        expect(ctx.workspaceConfig.ignoreDirectories).toEqual([])
+    })
+})
+
+describe('widenInitParamsToGitWorkTree', () => {
+    const posix = process.platform === 'win32' ? it.skip : it
+    let baseDir: string
+    let gitConfig: GitConfigIsolation
+
+    beforeEach(() => {
+        gitConfig = isolateGitConfig()
+        baseDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vue-ts-lsp-widen-home-')))
+    })
+
+    afterEach(() => {
+        vi.unstubAllEnvs()
+        gitConfig.remove()
+        fs.rmSync(baseDir, { recursive: true, force: true })
+    })
+
+    const paramsFor = (dirPath: string) => ({ processId: null, rootUri: pathToFileURL(dirPath).href, capabilities: {} })
+
+    // Fedora Atomic (/home -> /var/home), FreeBSD (/home -> /usr/home): HOME and the
+    // working directory can spell the same home directory differently.
+    posix('never widens to a git repository at the home directory, however HOME is spelled', () => {
+        const realHome = path.join(baseDir, 'real', 'home')
+        const sub = path.join(realHome, 'projects', 'app')
+        fs.mkdirSync(sub, { recursive: true })
+        initGitRepository(realHome)
+        fs.symlinkSync(path.join(baseDir, 'real'), path.join(baseDir, 'sym'))
+        const symHome = path.join(baseDir, 'sym', 'home')
+
+        vi.stubEnv('HOME', symHome)
+        expect(widenInitParamsToGitWorkTree(paramsFor(sub)).widened).toEqual([])
+
+        vi.stubEnv('HOME', realHome)
+        expect(widenInitParamsToGitWorkTree(paramsFor(path.join(symHome, 'projects', 'app'))).widened).toEqual([])
+    })
+
+    posix('widens to a git repository below the home directory', () => {
+        const home = path.join(baseDir, 'home')
+        const repo = path.join(home, 'repo')
+        const sub = path.join(repo, 'src')
+        fs.mkdirSync(sub, { recursive: true })
+        initGitRepository(repo)
+        vi.stubEnv('HOME', home)
+
+        expect(widenInitParamsToGitWorkTree(paramsFor(sub)).widened).toEqual([{ from: sub, to: repo }])
     })
 })

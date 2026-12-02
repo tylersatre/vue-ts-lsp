@@ -120,7 +120,7 @@ export function setupConfigHandler(ctx: ProxyContext, conn: MessageConnection, s
     conn.onRequest('workspace/configuration', (params: unknown) => {
         const p = params as { items: Array<{ section?: string }> }
         logger.debug('proxy', `workspace/configuration from ${serverName}: ${JSON.stringify(p.items)}`)
-        const settings = serverName === 'vtsls' ? buildVtslsSettings(ctx.savedVueTypescriptPluginLocation!) : buildVueLsSettings()
+        const settings = serverName === 'vtsls' ? buildVtslsSettings(ctx.savedVueTypescriptPluginLocation!, ctx.savedWorkspaceTsdk) : buildVueLsSettings()
         return p.items.map((item) => {
             if (!item.section) return settings
             const parts = item.section.split('.')
