@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.0
+
+### Minor Changes
+
+- 2611b98: Drop Node 20 support, which has reached end of life: the package now requires Node.js >= 22.12.0 and is built for a Node 22 target. CI tests Node 22, 24 and 26, and releases are published from Node 26.
+
+### Patch Changes
+
+- 9584a1e: `vue-ts-lsp --version` (`-v`) and `--help` (`-h`) now print the version or usage and exit instead of starting the language server and waiting for LSP input.
+- 9584a1e: `callHierarchy/incomingCalls` no longer lists a caller twice or counts import and re-export lines as calls. The proxy's references-based fallback, which finds callers tsserver cannot see (functions in `.vue` files, store methods called from templates), now skips references vtsls already reported as calls and references inside import or export declarations.
+- 9584a1e: Fix tsconfig `paths` aliases (and anything else from a parent `tsconfig.json`) not resolving when Claude Code runs in a subfolder of a project. Claude Code uses its current working directory as the workspace root, and TypeScript stopped looking for `tsconfig.json` there. The root is now widened to the top of its git work tree (never the home directory). `.claude/vue-ts-lsp.json` is read from the nearest folder that has one, from the launch folder up to that top.
+
+    The TypeScript vtsls runs is the nearest `node_modules/typescript` from the launch folder up to that top. A launch folder without its own TypeScript now uses the repository's instead of the proxy's bundled TypeScript 6.
+
 ## 0.4.0
 
 ### Minor Changes
